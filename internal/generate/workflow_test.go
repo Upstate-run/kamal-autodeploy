@@ -310,3 +310,141 @@ func TestOlderToolPinKeepsCompatibleWorkflow(t *testing.T) {
 		t.Fatal("new pin lacks preview")
 	}
 }
+
+// kamalStep returns the "Run Kamal" step of the generated workflow.
+func kamalStep(t *testing.T, cfg *config.Config) map[string]any {
+	t.Helper()
+	raw, err := Workflow(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree map[string]any
+	if err := yaml.Unmarshal(raw, &tree); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range tree["jobs"].(map[string]any) {
+		steps, _ := j.(map[string]any)["steps"].([]any)
+		for _, s := range steps {
+			step := s.(map[string]any)
+			if name, _ := step["name"].(string); strings.HasPrefix(name, "Run Kamal (") {
+				return step
+			}
+		}
+	}
+	t.Fatal("missing Run Kamal step")
+	return nil
+}
+
+func TestUpstateConfigSnapshotIsBoundToTheOperationAndFailsOpen(t *testing.T) {
+	cfg, err := config.Load("../../examples/simple/.kamal-autodeploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Upstate = &config.Upstate{CLIVersion: "0.2.13", SHA256: strings.Repeat("a", 64)}
+	cfg.ToolVersion = "v1.1.0"
+	step := kamalStep(t, cfg)
+	env := step["env"].(map[string]any)
+	op, _ := env[UpstateOperationEnv].(string)
+	for _, part := range []string{"github.run_id", "github.run_attempt", cfg.Units[0].ID} {
+		if !strings.Contains(op, part) {
+			t.Fatalf("operation ID %q must include %s so attempts never share evidence", op, part)
+		}
+	}
+	run, _ := step["run"].(string)
+	snapshot := strings.Index(run, "upstate hook snapshot")
+	kamal := strings.Index(run, `case "$ACTION"`)
+	if snapshot < 0 || kamal < 0 || snapshot > kamal {
+		t.Fatalf("snapshot must run before Kamal:\n%s", run)
+	}
+	if !strings.Contains(run, "command -v upstate") || !strings.Contains(run, "|| echo") {
+		t.Fatalf("snapshot must be optional and fail open:\n%s", run)
+	}
+	for _, forbidden := range []string{"curl", "ssh ", "KAMAL_AUTODEPLOY_SSH_KEY", "secrets."} {
+		if strings.Contains(run[snapshot:kamal], forbidden) {
+			t.Fatalf("snapshot step touches %s", forbidden)
+		}
+	}
+}
+
+func TestWorkflowWithoutUpstateIsUnchangedByConfigSnapshots(t *testing.T) {
+	cfg, err := config.Load("../../examples/simple/.kamal-autodeploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Upstate = nil
+	raw, err := Workflow(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "UPSTATE") || strings.Contains(string(raw), "hook snapshot") {
+		t.Fatal("standalone workflow must not mention Upstate")
+	}
+}
+
+func TestOperationIDIsProvidedOnlyWithUpstate(t *testing.T) {
+	cfg, err := config.Load("../../examples/simple/.kamal-autodeploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func() bool {
+		for _, name := range KamalProvidedVariables(cfg, cfg.Units[0]) {
+			if name == UpstateOperationEnv {
+				return true
+			}
+		}
+		return false
+	}
+	cfg.Upstate = nil
+	if has() {
+		t.Fatal("standalone workflow must not provide an Upstate operation ID")
+	}
+	cfg.Upstate = &config.Upstate{CLIVersion: "0.2.13", SHA256: strings.Repeat("a", 64)}
+	cfg.ToolVersion = "v1.1.0"
+	if !has() {
+		t.Fatal("readiness checks must recognize the supplied operation ID")
+	}
+}
+
+func TestSnapshotUsesEachUnitsOwnConfigAndDestination(t *testing.T) {
+	cfg, err := config.Load("../../examples/two-config/.kamal-autodeploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Upstate = &config.Upstate{CLIVersion: "0.2.13", SHA256: strings.Repeat("a", 64)}
+	cfg.ToolVersion = "v1.1.0"
+	cfg.Units[0].Destination = "production"
+	cfg.Units[1].Destination = ""
+	raw, err := Workflow(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree map[string]any
+	if err := yaml.Unmarshal(raw, &tree); err != nil {
+		t.Fatal(err)
+	}
+	jobs := tree["jobs"].(map[string]any)
+	for i, u := range cfg.Units {
+		var run, op string
+		steps, _ := jobs["deploy-"+u.ID].(map[string]any)["steps"].([]any)
+		for _, s := range steps {
+			step := s.(map[string]any)
+			if name, _ := step["name"].(string); strings.HasPrefix(name, "Run Kamal (") {
+				run, _ = step["run"].(string)
+				op, _ = step["env"].(map[string]any)[UpstateOperationEnv].(string)
+			}
+		}
+		want := "upstate hook snapshot -c " + shellQuote(u.Config)
+		if i == 0 {
+			want += " -d " + shellQuote("production")
+		}
+		if !strings.Contains(run, want+" ||") {
+			t.Fatalf("unit %s: snapshot must pass its own selectors, want %q in:\n%s", u.ID, want, run)
+		}
+		if i == 1 && strings.Contains(run, "hook snapshot -c "+shellQuote(u.Config)+" -d") {
+			t.Fatalf("unit %s has no destination; none may be invented", u.ID)
+		}
+		if !strings.HasSuffix(op, "-"+u.ID) {
+			t.Fatalf("operation ID %q must be unique per unit %s", op, u.ID)
+		}
+	}
+}

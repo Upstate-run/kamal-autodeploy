@@ -4,7 +4,7 @@ Requires kamal-autodeploy v0.1.8 or newer. This optional per-unit integration co
 
 ## Server and network
 
-Install and authenticate Tailscale on the deployment host using the official installation instructions. Keep ordinary OpenSSH running; do not enable Tailscale SSH for this integration. It uses the existing dedicated CI SSH key and pinned OpenSSH host key, carried over Tailscale. KAD uses direct HTTPS exchanges so identity/access/node keys never enter subprocess arguments, logs or tracked files; provider error bodies are withheld.
+Install and authenticate Tailscale on the deployment host using the official installation instructions. Keep ordinary OpenSSH running; do not enable Tailscale SSH for this integration. It uses the existing dedicated CI SSH key and pinned OpenSSH host key, carried over Tailscale. Kamal Autodeploy uses direct HTTPS exchanges so identity/access/node keys never enter subprocess arguments, logs or tracked files; provider error bodies are withheld.
 
 Use the host's stable Tailscale IPv4 address in **both** the Kamal server entries and the reviewed unit's `ssh.hosts`. Update any reporting mappings that match deployment target addresses. Preserve shared host locks and unit ordering. A transport-address change does not create a new physical server or require replacing its CI keys.
 
@@ -36,7 +36,7 @@ In Tailscale's trust credentials settings create a federated OIDC identity for e
 - Scope: **Auth Keys / Write** only, restricted to the runner tag above.
 - Audience: use the generated audience; record it and the client ID.
 
-Use separate identities for separate environments. The subject binds the repository and environment, not a branch; retain KAD's main-only custom deployment branch policies in each GitHub environment. Do not broaden subjects to wildcard repositories or pull requests.
+Use separate identities for separate environments. The subject binds the repository and environment, not a branch; retain Kamal Autodeploy's main-only custom deployment branch policies in each GitHub environment. Do not broaden subjects to wildcard repositories or pull requests.
 
 Store the client ID and audience as **environment variables** (these identifiers are not credentials):
 
@@ -45,7 +45,7 @@ gh variable set KAMAL_AUTODEPLOY_TAILSCALE_CLIENT_ID --repo OWNER/REPO --env ENV
 gh variable set KAMAL_AUTODEPLOY_TAILSCALE_AUDIENCE --repo OWNER/REPO --env ENVIRONMENT
 ```
 
-Both commands prompt for their value. The generated job receives `id-token: write`, exchanges the OIDC token for a single-use ephemeral node key, stores it in a mode-0600 runner temporary file, and connects using the SHA-pinned official Tailscale action with a `file:` key reference, waits for peer connectivity, and fails closed on errors. The key expires after five minutes if unused; a non-reusable key is consumed when the node joins. Job cleanup deletes the key file, and the action logs out its ephemeral node. Selection/summary jobs do not join the tailnet. The action's pinned default Tailscale client and cache are used; no second VPN installation path is maintained by KAD.
+Both commands prompt for their value. The generated job receives `id-token: write`, exchanges the OIDC token for a single-use ephemeral node key, stores it in a mode-0600 runner temporary file, and connects using the SHA-pinned official Tailscale action with a `file:` key reference, waits for peer connectivity, and fails closed on errors. The key expires after five minutes if unused; a non-reusable key is consumed when the node joins. Job cleanup deletes the key file, and the action logs out its ephemeral node. Selection/summary jobs do not join the tailnet. The action's pinned default Tailscale client and cache are used; no second VPN installation path is maintained by Kamal Autodeploy.
 
 ## Reviewed unit and host identity
 
@@ -60,7 +60,7 @@ ssh:
   hosts: [100.101.102.103]
 ```
 
-Set `tool_version` to a compatible published version, then regenerate with `kamal-autodeploy init`. Commit the Kamal configs, updated mappings, reviewed KAD config and generated workflow together. Keep activation manual for the first deployment.
+Set `tool_version` to a compatible published version, then regenerate with `kamal-autodeploy init`. Commit the Kamal configs, updated mappings, reviewed Kamal Autodeploy config and generated workflow together. Keep activation manual for the first deployment.
 
 Your workstation must also reach the tailnet for provisioning's host-key scan. Verify the server's OpenSSH fingerprint through a trusted existing connection or provider console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`), then pin the **Tailscale address** with `provision --host-fingerprint '100.101.102.103=SHA256:...'`. Never substitute a scan for verification or bypass host-key checks. Existing authorized CI keys stay installed.
 

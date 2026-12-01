@@ -150,7 +150,7 @@ func ValidID(id string) bool { return idPattern.MatchString(id) }
 // names would override the job's own controls (or the runner's).
 var reserved = map[string]bool{"ACTION": true, "DEPLOY_SHA": true, "ROLLBACK_VERSION": true, "SECRETS_FILE": true,
 	"SSH_KEY": true, "KNOWN_HOSTS": true, "SSH_AUTH_SOCK": true, "SSH_AGENT_PID": true, "PATH": true, "HOME": true,
-	"UPSTATE_HOOK_TOKEN": true, "UPSTATE_HOOK_ENVIRONMENT": true, "UPSTATE_URL": true, "UPSTATE_CLI_VERSION": true, "UPSTATE_CLI_SHA256": true,
+	"UPSTATE_HOOK_TOKEN": true, "UPSTATE_OPERATION_ID": true, "UPSTATE_HOOK_ENVIRONMENT": true, "UPSTATE_URL": true, "UPSTATE_CLI_VERSION": true, "UPSTATE_CLI_SHA256": true,
 	"GOFLAGS": true, "GOTOOLCHAIN": true, "BASELINE": true, "RUN_URL": true, "DEPLOYMENT_ID": true, "OUTCOME": true}
 
 // ReservedName reports whether a secret name collides with the workflow's own environment.
@@ -247,6 +247,51 @@ func SupportsBatchPreviewVersion(version string) bool {
 		return false
 	}
 	return e1 == nil && e2 == nil && e3 == nil && (major > 0 || minor > 1 || (minor == 1 && patch >= 9))
+}
+
+// failureExcerptPseudoSince is the commit time (UTC, yyyymmddhhmmss) of the first commit that
+// contains the failure excerpt capture. A Go pseudo-version such as
+// v1.0.1-0.20261117120000-abcdefabcdef names the commit it was built from, so it supports
+// the feature only when that commit is not older than this. Raise it to the merge commit's
+// time when merging if the merge is later.
+const failureExcerptPseudoSince = "20261127163229"
+
+var pseudoVersionTime = regexp.MustCompile(`-(?:[0-9A-Za-z.]*\.)?0\.([0-9]{14})-[0-9a-f]{12}$`)
+
+// SupportsFailureExcerptVersion gates the output capture, job summary and optional Upstate
+// failure excerpt in generated workflows (commands added after v1.0.0). A workflow pinned to
+// an older tool keeps the previous, unchanged Kamal step.
+func SupportsFailureExcerptVersion(version string) bool {
+	if sourceSHAPattern.MatchString(version) {
+		return true
+	}
+	if m := pseudoVersionTime.FindStringSubmatch(version); m != nil {
+		return m[1] >= failureExcerptPseudoSince
+	}
+	base := strings.SplitN(strings.TrimPrefix(version, "v"), "-", 2)[0]
+	parts := strings.Split(base, ".")
+	if len(parts) != 3 || strings.Contains(version, "-") {
+		return false
+	}
+	major, e1 := strconv.Atoi(parts[0])
+	minor, e2 := strconv.Atoi(parts[1])
+	if e1 != nil || e2 != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && minor >= 1)
+}
+
+// SupportsFailureExcerpt reports whether the pinned Upstate CLI has the
+// allowlist-first excerpt command.
+func (u *Upstate) SupportsFailureExcerpt() bool {
+	if u == nil || !semverPattern.MatchString(u.CLIVersion) {
+		return false
+	}
+	parts := strings.Split(u.CLIVersion, ".")
+	major, _ := strconv.ParseUint(parts[0], 10, 64)
+	minor, _ := strconv.ParseUint(parts[1], 10, 64)
+	patch, _ := strconv.ParseUint(parts[2], 10, 64)
+	return major > 0 || minor > 2 || (minor == 2 && patch >= 44)
 }
 
 // TailscaleHost accepts direct tailnet peers; subnet routing and public fallback

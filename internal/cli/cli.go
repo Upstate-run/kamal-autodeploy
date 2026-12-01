@@ -51,7 +51,7 @@ Usage:
   kamal-autodeploy version
 
 Used by the generated workflow:
-  kamal-autodeploy select | guard | record | preview
+  kamal-autodeploy select | guard | record | preview | failure-summary
 `
 
 type Env struct {
@@ -65,6 +65,8 @@ type Env struct {
 	Interactive bool
 	Color       bool // output is a color-capable terminal; Main honors even an empty NO_COLOR
 	Getenv      func(string) string
+	// Environ lists the process environment (nil means none); used only to learn secret values to redact.
+	Environ func() []string
 }
 
 // Main is the entry point; it returns the process exit code.
@@ -76,7 +78,7 @@ func Main(args []string) int {
 	}
 	r := osRunner{dir: dir}
 	_, noColor := os.LookupEnv("NO_COLOR")
-	env := &Env{Color: isTerminal(os.Stdout) && !noColor && os.Getenv("TERM") != "dumb", Dir: dir, In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Runner: r, Piper: r, Interactive: isTerminal(os.Stdin), Getenv: os.Getenv}
+	env := &Env{Color: isTerminal(os.Stdout) && !noColor && os.Getenv("TERM") != "dumb", Dir: dir, In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Runner: r, Piper: r, Interactive: isTerminal(os.Stdin), Getenv: os.Getenv, Environ: os.Environ}
 	if err := Run(env, args); err != nil {
 		fmt.Fprintln(os.Stderr, "kamal-autodeploy:", err)
 		return 1
@@ -126,6 +128,10 @@ func Run(e *Env, args []string) error {
 		return verifyHostsCommand(e, args[1:])
 	case "record":
 		return recordCommand(e, args[1:])
+	case "failure-summary":
+		return failureSummaryCommand(e, args[1:])
+	case "capture-tail":
+		return captureTailCommand(e, args[1:])
 	}
 	return fmt.Errorf("unknown command %q; run kamal-autodeploy --help", args[0])
 }

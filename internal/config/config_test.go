@@ -118,7 +118,7 @@ func TestOutputKeyCollisionsAndReservedNames(t *testing.T) {
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "collide") {
 		t.Errorf("api-web and api_web must collide: %v", err)
 	}
-	for _, name := range []string{"ACTION", "DEPLOY_SHA", "ROLLBACK_VERSION", "UPSTATE_HOOK_TOKEN", "RUNNER_TEMP", "KAMAL_AUTODEPLOY_SSH_KEY"} {
+	for _, name := range []string{"ACTION", "DEPLOY_SHA", "ROLLBACK_VERSION", "UPSTATE_HOOK_TOKEN", "UPSTATE_OPERATION_ID", "RUNNER_TEMP", "KAMAL_AUTODEPLOY_SSH_KEY"} {
 		raw := strings.Replace(valid, "secrets: [RAILS_MASTER_KEY]", "secrets: ["+name+"]", 1)
 		if _, err := Parse([]byte(raw)); err == nil {
 			t.Errorf("%s must be reserved", name)
@@ -282,6 +282,27 @@ func TestBatchPreviewVersionBoundary(t *testing.T) {
 	} {
 		if got := SupportsBatchPreviewVersion(version); got != want {
 			t.Errorf("%s: got %v, want %v", version, got, want)
+		}
+	}
+}
+
+func TestFailureExcerptVersionBoundary(t *testing.T) {
+	for v, want := range map[string]bool{
+		"v1.0.0":                               false,
+		"v1.0.9":                               false,
+		"v1.1.0":                               true,
+		"v2.0.0":                               true,
+		"v1.1.0-rc1":                           false,
+		"v1.0.1-0.20261116235959-abcdefabcdef": false,
+		"v1.0.1-0.20261127163228-abcdefabcdef": false,
+		"v1.0.1-0." + failureExcerptPseudoSince + "-abcdefabcdef": true,
+		"v1.0.1-0.20270101000000-abcdefabcdef":                    true,
+		"v0.9.0":                                                  false,
+		strings.Repeat("a", 40):                                   true,
+		"garbage":                                                 false,
+	} {
+		if got := SupportsFailureExcerptVersion(v); got != want {
+			t.Errorf("%s: got %v, want %v", v, got, want)
 		}
 	}
 }
