@@ -294,6 +294,45 @@ func (u *Upstate) SupportsFailureExcerpt() bool {
 	return major > 0 || minor > 2 || (minor == 2 && patch >= 44)
 }
 
+// failureReportPseudoSince is the commit time (UTC, yyyymmddhhmmss) of the first commit that
+// reports a failed Kamal step to Upstate. Same rule as failureExcerptPseudoSince.
+const failureReportPseudoSince = "20261203000000"
+
+// SupportsFailureReportVersion gates the generated step that tells Upstate the Kamal step
+// failed (added after v1.1.0). A workflow pinned to an older tool keeps its previous steps.
+func SupportsFailureReportVersion(version string) bool {
+	if sourceSHAPattern.MatchString(version) {
+		return true
+	}
+	if m := pseudoVersionTime.FindStringSubmatch(version); m != nil {
+		return m[1] >= failureReportPseudoSince
+	}
+	parts := strings.Split(strings.TrimPrefix(version, "v"), ".")
+	if len(parts) != 3 || strings.Contains(version, "-") {
+		return false
+	}
+	major, e1 := strconv.Atoi(parts[0])
+	minor, e2 := strconv.Atoi(parts[1])
+	patch, e3 := strconv.Atoi(parts[2])
+	if e1 != nil || e2 != nil || e3 != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && (minor > 1 || (minor == 1 && patch >= 1)))
+}
+
+// SupportsFailureReport reports whether the pinned Upstate CLI has `upstate hook failed`
+// (Upstate CLI 0.2.53).
+func (u *Upstate) SupportsFailureReport() bool {
+	if u == nil || !semverPattern.MatchString(u.CLIVersion) {
+		return false
+	}
+	parts := strings.Split(u.CLIVersion, ".")
+	major, _ := strconv.ParseUint(parts[0], 10, 64)
+	minor, _ := strconv.ParseUint(parts[1], 10, 64)
+	patch, _ := strconv.ParseUint(parts[2], 10, 64)
+	return major > 0 || minor > 2 || (minor == 2 && patch >= 53)
+}
+
 // TailscaleHost accepts direct tailnet peers; subnet routing and public fallback
 // are deliberately outside this transport option.
 func TailscaleHost(host string) bool {

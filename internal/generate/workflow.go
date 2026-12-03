@@ -638,6 +638,9 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	if config.SupportsFailureExcerptVersion(c.ToolVersion) {
 		renderFinalizeOutput(w, c, u, kamalRuns, kamalStep)
 	}
+	if c.Upstate != nil && config.SupportsFailureExcerptVersion(c.ToolVersion) && config.SupportsFailureReportVersion(c.ToolVersion) && c.Upstate.SupportsFailureExcerpt() && c.Upstate.SupportsFailureReport() {
+		renderFailureReport(w, u)
+	}
 
 	w.l(6, "- name: Record the outcome on the GitHub Deployment")
 	w.l(8, "if: ${{ always() && steps.guard.outputs.deployment_id != '' }}")
@@ -890,5 +893,31 @@ func renderFinalizeOutput(w *writer, c *config.Config, u config.Unit, kamalRuns 
 		w.l(10, `fi`)
 	}
 	w.l(10, `rm -rf -- "${KAMAL_AUTODEPLOY_CAPTURE_DIR:-/nonexistent-kad-dir}"`)
+	w.l(10, "exit 0")
+}
+
+// renderFailureReport tells Upstate the Kamal step failed, after the finalize step (so after
+// the excerpt upload), so the receipt reads "Deployment failed" within about a minute rather
+// than waiting out its verification deadline. It sends the exit status only, under this run's
+// operation ID. A succeeding run skips it. It never fails the job: a missing or older upstate
+// command, a missing token or a server that does not know the phase is a notice.
+func renderFailureReport(w *writer, u config.Unit) {
+	w.l(6, "- name: Report a failed Kamal step to Upstate")
+	w.l(8, "if: ${{ always() && steps.kamal.outcome == 'failure' }}")
+	w.l(8, "continue-on-error: true")
+	w.l(8, "env:")
+	w.l(10, "%s: ${{ secrets.%s }}", UpstateToken, UpstateToken)
+	w.l(10, "%s: ${{ vars.%s }}", UpstateEnvVar, UpstateEnvVar)
+	w.l(10, "%s: ${{ vars.%s }}", UpstateURLVar, UpstateURLVar)
+	w.l(10, "%s: kamal-autodeploy-${{ github.run_id }}-${{ github.run_attempt }}-%s", UpstateOperationEnv, u.ID)
+	w.l(10, "KAMAL_AUTODEPLOY_UPSTATE_CLI: ${{ steps.upstate-cli.outputs.binary }}")
+	w.l(10, "KAMAL_AUTODEPLOY_EXIT_CODE: ${{ steps.kamal.outputs.exit_code }}")
+	w.l(8, "run: |")
+	w.l(10, "set +e")
+	w.l(10, `if [ -n "${%s:-}" ] && [ -x "${KAMAL_AUTODEPLOY_UPSTATE_CLI:-}" ]; then`, UpstateEnvVar)
+	w.l(10, `  code="${KAMAL_AUTODEPLOY_EXIT_CODE:-1}"`)
+	w.l(10, `  case "$code" in ''|*[!0-9]*) code=1 ;; esac`)
+	w.l(10, `  "$KAMAL_AUTODEPLOY_UPSTATE_CLI" hook failed --operation "$%s" --exit-code "$code" || echo "::notice::Upstate failure report skipped; the receipt will resolve on its own."`, UpstateOperationEnv)
+	w.l(10, `fi`)
 	w.l(10, "exit 0")
 }
