@@ -27,7 +27,7 @@ func previewCommand(e *Env, args []string) error {
 	repo := gitx.Git{Dir: root}
 	raw, err := repo.FileAt(*base, config.FileName)
 	if err != nil {
-		return errors.New("PR base has no readable " + config.FileName + "; initialize KAD on the base branch first")
+		return errors.New("PR base has no readable " + config.FileName + "; initialize Kamal Autodeploy on the base branch first")
 	}
 	cfg, err := config.Parse([]byte(raw))
 	if err != nil {
@@ -42,8 +42,8 @@ func previewCommand(e *Env, args []string) error {
 		return err
 	}
 	var summary strings.Builder
-	summary.WriteString("### KAD PR deploy preview\n\nPlan only. No deploy has run.\n\n")
-	summary.WriteString("Uses the base branch's KAD rules and this PR's changes. Actual deployment selection uses each unit's last successful deployment and required CI on the merged commit.\n\n")
+	summary.WriteString("### Kamal Autodeploy PR deploy preview\n\nPlan only. No deploy has run.\n\n")
+	summary.WriteString("Uses the base branch's Kamal Autodeploy rules and this PR's changes. Actual deployment selection uses each unit's last successful deployment and required CI on the merged commit.\n\n")
 	if selection.SkipDeploy(e.Getenv("PR_TITLE")) || selection.SkipDeploy(e.Getenv("PR_BODY")) {
 		summary.WriteString("This PR requests [skip-deploy]. Automatic deployment will be held if the marker is preserved in the landed commit message.\n\n")
 	}

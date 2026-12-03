@@ -30,7 +30,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 ## Install
 
 ```sh
-go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.0
+go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.1
 ```
 
 Published releases also provide macOS/Linux binary archives and `checksums.txt`; use those when Go is not installed locally and verify the archive checksum before use. Go installs use the module proxy and checksum database. The generated workflow pins the reviewed tool version. See [the release configuration](.goreleaser.yaml).
@@ -147,7 +147,7 @@ locally with the same behavior:
 kamal-autodeploy preview --base BASE_COMMIT_SHA --head PR_HEAD_SHA
 ```
 
-After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.0` and
+After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.1` and
 review the generated workflow to add Kamal output capture, a failure job
 summary and failed-step reporting. For Upstate receipts with configuration
 snapshots, optional failure excerpts and failed-step reports, add

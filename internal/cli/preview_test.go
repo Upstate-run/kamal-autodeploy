@@ -82,6 +82,24 @@ func TestPreviewUsesBaseRulesWithoutExecutingPR(t *testing.T) {
 	if strings.Contains(out.String(), "<img") {
 		t.Fatal("unescaped PR path")
 	}
+	for _, want := range []string{"### Kamal Autodeploy PR deploy preview", "base branch's Kamal Autodeploy rules"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out.String(), "KAD") {
+		t.Fatalf("internal shorthand in customer output: %s", out)
+	}
+}
+
+func TestPreviewMissingBaseConfigNamesProduct(t *testing.T) {
+	dir := fixtureRepo(t, "two-services", "git@github.com:acme/shop.git")
+	e, _ := testEnv(dir)
+	sha := commitSHA(t, dir)
+	err := Run(e, []string{"preview", "--base", sha, "--head", sha})
+	if err == nil || !strings.Contains(err.Error(), "initialize Kamal Autodeploy on the base branch first") || strings.Contains(err.Error(), "KAD") {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
 
 func TestPreviewRejectsInvalidRevisions(t *testing.T) {
