@@ -19,7 +19,7 @@ const (
 	CheckoutAction  = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 	TailscaleAction = "tailscale/github-action@99a8333667fff04fdd6cffb46dfd409f8329a7bf # v4.3.0"
 	SetupGoAction   = "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0"
-	SetupRubyAction = "ruby/setup-ruby@26e5b7d197ebf60545ee9667bcbace0be11ccaec # Ruby 3.4.12 support"
+	SetupRubyAction = "ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0, Ruby 3.4.13 support"
 	GoVersion       = "1.27.3"
 	GemRubyVersion  = "3.4"
 	ModulePath      = "github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy"
@@ -396,6 +396,10 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	if u.Tailscale != nil {
 		w.l(6, "id-token: write")
 	}
+	if c.Upstate.SupportsActorAttribution() && config.SupportsWhoShippedVersion(c.ToolVersion) {
+		// Read-only: looks up the pull request of the deployed commit to name who shipped it.
+		w.l(6, "pull-requests: read")
+	}
 	w.l(4, "env:")
 	w.l(6, "ACTION: ${{ needs.select.outputs.%s_action }}", k)
 	w.l(6, "DEPLOY_SHA: ${{ needs.select.outputs.%s_sha }}", k)
@@ -541,6 +545,10 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 		if excerpt {
 			w.l(10, `echo "binary=$dir/upstate" >> "$GITHUB_OUTPUT"`)
 		}
+	}
+
+	if c.Upstate.SupportsActorAttribution() && config.SupportsWhoShippedVersion(c.ToolVersion) {
+		renderWhoShipped(w, c, kamalRuns)
 	}
 
 	w.l(6, "- name: Verify selected checkout host pins")
@@ -894,6 +902,43 @@ func renderFinalizeOutput(w *writer, c *config.Config, u config.Unit, kamalRuns 
 	}
 	w.l(10, `rm -rf -- "${KAMAL_AUTODEPLOY_CAPTURE_DIR:-/nonexistent-kad-dir}"`)
 	w.l(10, "exit 0")
+}
+
+// renderWhoShipped names the pull request author and merger of the deployed commit so the
+// Upstate CLI can record who shipped. Best effort: any failure leaves the values empty and
+// never affects the deploy. Logins only, never emails. Rollbacks are skipped, because the
+// deployed commit is not what a rollback ships.
+func renderWhoShipped(w *writer, c *config.Config, kamalRuns string) {
+	w.l(6, "- name: Look up who shipped (pull request author and merger)")
+	w.l(8, "continue-on-error: true")
+	w.l(8, "timeout-minutes: 2")
+	w.l(8, "if: ${{ %s && env.ACTION == 'deploy' && vars.%s != '' }}", kamalRuns, UpstateEnvVar)
+	w.l(8, "env:")
+	w.l(10, "GH_TOKEN: ${{ github.token }}")
+	w.l(10, "GH_ENTERPRISE_TOKEN: ${{ github.token }}")
+	w.l(10, "GITHUB_SERVER_URL: ${{ github.server_url }}")
+	w.l(10, "REPOSITORY: ${{ github.repository }}")
+	w.l(10, "DEPLOY_BRANCH: %s", quote(c.Branch))
+	w.l(8, "run: |")
+	for _, s := range []string{
+		`set +e`,
+		`host="${GITHUB_SERVER_URL#*://}"; host="${host%%/*}"; [ -z "$host" ] || export GH_HOST="$host"`,
+		// Only a merged PR into the deploy branch whose merge commit is the deployed commit counts;
+		// the list can also hold open or unrelated PRs that merely contain the commit.
+		`rows="$(timeout 20 gh api "repos/${REPOSITORY}/commits/${DEPLOY_SHA}/pulls" --jq '.[] | select(.merged_at != null) | [(.number // "" | tostring), (.user.login // ""), (.base.ref // ""), (.merge_commit_sha // "")] | @tsv' 2>/dev/null)" || rows=""`,
+		`author=""; number=""`,
+		`while IFS=$'\t' read -r n a base sha; do`,
+		`  if [ "$base" = "$DEPLOY_BRANCH" ] && [ "$sha" = "$DEPLOY_SHA" ]; then number="$n"; author="$a"; break; fi`,
+		`done <<< "$rows"`,
+		`merger=""`,
+		`if [[ "$number" =~ ^[0-9]+$ ]]; then merger="$(timeout 20 gh api "repos/${REPOSITORY}/pulls/${number}" --jq '.merged_by.login // ""' 2>/dev/null)" || merger=""; fi`,
+		`login='^[A-Za-z0-9][A-Za-z0-9_-]{0,38}(\[bot\])?$'`,
+		`if [[ "$author" =~ $login ]]; then echo "UPSTATE_PR_AUTHOR=$author" >> "$GITHUB_ENV"; fi`,
+		`if [[ "$merger" =~ $login ]]; then echo "UPSTATE_PR_MERGER=$merger" >> "$GITHUB_ENV"; fi`,
+		`exit 0`,
+	} {
+		w.l(10, "%s", s)
+	}
 }
 
 // renderFailureReport tells Upstate the Kamal step failed, after the finalize step (so after

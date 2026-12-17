@@ -150,7 +150,7 @@ func ValidID(id string) bool { return idPattern.MatchString(id) }
 // names would override the job's own controls (or the runner's).
 var reserved = map[string]bool{"ACTION": true, "DEPLOY_SHA": true, "ROLLBACK_VERSION": true, "SECRETS_FILE": true,
 	"SSH_KEY": true, "KNOWN_HOSTS": true, "SSH_AUTH_SOCK": true, "SSH_AGENT_PID": true, "PATH": true, "HOME": true,
-	"UPSTATE_HOOK_TOKEN": true, "UPSTATE_OPERATION_ID": true, "UPSTATE_HOOK_ENVIRONMENT": true, "UPSTATE_URL": true, "UPSTATE_CLI_VERSION": true, "UPSTATE_CLI_SHA256": true,
+	"UPSTATE_HOOK_TOKEN": true, "UPSTATE_OPERATION_ID": true, "UPSTATE_HOOK_ENVIRONMENT": true, "UPSTATE_URL": true, "UPSTATE_PR_AUTHOR": true, "UPSTATE_PR_MERGER": true, "UPSTATE_CLI_VERSION": true, "UPSTATE_CLI_SHA256": true,
 	"GOFLAGS": true, "GOTOOLCHAIN": true, "BASELINE": true, "RUN_URL": true, "DEPLOYMENT_ID": true, "OUTCOME": true}
 
 // ReservedName reports whether a secret name collides with the workflow's own environment.
@@ -320,6 +320,32 @@ func SupportsFailureReportVersion(version string) bool {
 	return major > 1 || (major == 1 && (minor > 1 || (minor == 1 && patch >= 1)))
 }
 
+// whoShippedPseudoSince is the commit time (UTC, yyyymmddhhmmss) of the first commit that
+// reports who shipped. Same rule as failureExcerptPseudoSince.
+const whoShippedPseudoSince = "20261217000000"
+
+// SupportsWhoShippedVersion gates the generated pull request lookup (added after v1.2.1). A
+// workflow pinned to an older tool keeps its previous steps.
+func SupportsWhoShippedVersion(version string) bool {
+	if sourceSHAPattern.MatchString(version) {
+		return true
+	}
+	if m := pseudoVersionTime.FindStringSubmatch(version); m != nil {
+		return m[1] >= whoShippedPseudoSince
+	}
+	parts := strings.Split(strings.TrimPrefix(version, "v"), ".")
+	if len(parts) != 3 || strings.Contains(version, "-") {
+		return false
+	}
+	major, e1 := strconv.Atoi(parts[0])
+	minor, e2 := strconv.Atoi(parts[1])
+	patch, e3 := strconv.Atoi(parts[2])
+	if e1 != nil || e2 != nil || e3 != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && (minor > 2 || (minor == 2 && patch >= 2)))
+}
+
 // SupportsFailureReport reports whether the pinned Upstate CLI has `upstate hook failed`
 // (Upstate CLI 0.2.53).
 func (u *Upstate) SupportsFailureReport() bool {
@@ -331,6 +357,19 @@ func (u *Upstate) SupportsFailureReport() bool {
 	minor, _ := strconv.ParseUint(parts[1], 10, 64)
 	patch, _ := strconv.ParseUint(parts[2], 10, 64)
 	return major > 0 || minor > 2 || (minor == 2 && patch >= 53)
+}
+
+// SupportsActorAttribution reports whether the pinned Upstate CLI reads UPSTATE_PR_AUTHOR and
+// UPSTATE_PR_MERGER to record who shipped a deploy (Upstate CLI 0.2.74).
+func (u *Upstate) SupportsActorAttribution() bool {
+	if u == nil || !semverPattern.MatchString(u.CLIVersion) {
+		return false
+	}
+	parts := strings.Split(u.CLIVersion, ".")
+	major, _ := strconv.ParseUint(parts[0], 10, 64)
+	minor, _ := strconv.ParseUint(parts[1], 10, 64)
+	patch, _ := strconv.ParseUint(parts[2], 10, 64)
+	return major > 0 || minor > 2 || (minor == 2 && patch >= 74)
 }
 
 // TailscaleHost accepts direct tailnet peers; subnet routing and public fallback

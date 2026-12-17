@@ -448,3 +448,132 @@ func TestSnapshotUsesEachUnitsOwnConfigAndDestination(t *testing.T) {
 		}
 	}
 }
+
+func whoShippedWorkflow(t *testing.T, cliVersion string, toolVersion ...string) (map[string]any, []map[string]any) {
+	t.Helper()
+	cfg, err := config.Load("../../examples/simple/.kamal-autodeploy.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Upstate = &config.Upstate{CLIVersion: cliVersion, SHA256: strings.Repeat("a", 64)}
+	cfg.ToolVersion = strings.Repeat("a", 40) // a source build, which has every feature
+	if len(toolVersion) > 0 {
+		cfg.ToolVersion = toolVersion[0]
+	}
+	raw, err := Workflow(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree map[string]any
+	if err := yaml.Unmarshal(raw, &tree); err != nil {
+		t.Fatal(err)
+	}
+	var found []map[string]any
+	for name, j := range tree["jobs"].(map[string]any) {
+		if name == "select" || name == "report" {
+			continue
+		}
+		for _, s := range j.(map[string]any)["steps"].([]any) {
+			step := s.(map[string]any)
+			if n, _ := step["name"].(string); strings.HasPrefix(n, "Look up who shipped") {
+				found = append(found, step)
+			}
+		}
+	}
+	return tree, found
+}
+
+func TestWhoShippedStepNeedsActorCapableCLI(t *testing.T) {
+	_, old := whoShippedWorkflow(t, "0.2.73")
+	if len(old) != 0 {
+		t.Fatal("an older CLI pin must not gain the who-shipped step")
+	}
+	if _, oldTool := whoShippedWorkflow(t, "0.2.74", "v1.2.1"); len(oldTool) != 0 {
+		t.Fatal("an older tool pin must not gain the who-shipped step, even with CLI 0.2.74")
+	}
+	tree, steps := whoShippedWorkflow(t, "0.2.74")
+	if len(steps) == 0 {
+		t.Fatal("0.2.74 pin has no who-shipped step")
+	}
+	for _, j := range tree["jobs"].(map[string]any) {
+		job := j.(map[string]any)
+		perms, _ := job["permissions"].(map[string]any)
+		hasStep := false
+		for _, s := range job["steps"].([]any) {
+			if n, _ := s.(map[string]any)["name"].(string); strings.HasPrefix(n, "Look up who shipped") {
+				hasStep = true
+			}
+		}
+		if hasStep && perms["pull-requests"] != "read" {
+			t.Fatalf("deploy job needs pull-requests: read, has %v", perms)
+		}
+		if !hasStep && perms["pull-requests"] != nil {
+			t.Fatalf("job without the lookup must not hold pull-requests: %v", perms)
+		}
+	}
+	step := steps[0]
+	if step["timeout-minutes"] != 2 {
+		t.Fatal("lookup needs a short timeout")
+	}
+	if step["continue-on-error"] != true {
+		t.Fatal("lookup must not fail the deploy")
+	}
+}
+
+func TestWhoShippedScript(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	_, steps := whoShippedWorkflow(t, "0.2.74")
+	script := steps[0]["run"].(string)
+	sha := strings.Repeat("a", 40)
+	pr := func(number int, login, base, mergeSHA string, merged bool) string {
+		mergedAt := "null"
+		if merged {
+			mergedAt = `"2026-12-17T00:00:00Z"`
+		}
+		return fmt.Sprintf(`{"number":%d,"user":{"login":%q},"base":{"ref":%q},"merge_commit_sha":%q,"merged_at":%s}`, number, login, base, mergeSHA, mergedAt)
+	}
+	list := func(prs ...string) string { return "[" + strings.Join(prs, ",") + "]" }
+	for _, tc := range []struct {
+		name, pulls, merged, want string
+	}{
+		{"merged", list(pr(7, "alice", "main", sha, true)), "bob", "UPSTATE_PR_AUTHOR=alice\nUPSTATE_PR_MERGER=bob\n"},
+		{"bot author", list(pr(8, "dependabot[bot]", "main", sha, true)), "bob", "UPSTATE_PR_AUTHOR=dependabot[bot]\nUPSTATE_PR_MERGER=bob\n"},
+		{"managed user", list(pr(7, "mona-cat_octo", "main", sha, true)), "", "UPSTATE_PR_AUTHOR=mona-cat_octo\n"},
+		{"direct push", "[]", "", ""},
+		{"no merger", list(pr(7, "alice", "main", sha, true)), "", "UPSTATE_PR_AUTHOR=alice\n"},
+		{"unsafe login", list(pr(7, "a@b.com", "main", sha, true)), "x y", ""},
+		{"open PR", list(pr(7, "alice", "main", sha, false)), "bob", ""},
+		{"merged into another base", list(pr(7, "alice", "release", sha, true)), "bob", ""},
+		{"merge commit is another commit", list(pr(7, "alice", "main", strings.Repeat("b", 40), true)), "bob", ""},
+		{"multiple PRs", list(pr(5, "open-user", "main", sha, false), pr(6, "other-base", "release", sha, true), pr(7, "alice", "main", sha, true)), "bob", "UPSTATE_PR_AUTHOR=alice\nUPSTATE_PR_MERGER=bob\n"},
+		{"api failure", "FAIL", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			gh := `#!/bin/sh
+case "$2" in
+ */commits/*/pulls) [ "$FAKE_PULLS" != FAIL ] || exit 1; printf '%s' "$FAKE_PULLS" | jq -r "$4" ;;
+ */pulls/*) printf '%s\n' "$FAKE_MERGED" ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "timeout"), []byte("#!/bin/sh\nshift\nexec \"$@\"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			envFile := filepath.Join(dir, "env")
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "REPOSITORY=o/r", "DEPLOY_SHA="+sha, "DEPLOY_BRANCH=main", "GITHUB_ENV="+envFile, "GITHUB_SERVER_URL=https://ghe.example.com", "FAKE_PULLS="+tc.pulls, "FAKE_MERGED="+tc.merged)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("lookup failed the step: %v %s", err, out)
+			}
+			got, _ := os.ReadFile(envFile)
+			if string(got) != tc.want {
+				t.Fatalf("GITHUB_ENV = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

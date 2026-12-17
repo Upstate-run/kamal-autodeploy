@@ -30,7 +30,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 ## Install
 
 ```sh
-go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.1
+go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.2
 ```
 
 Published releases also provide macOS/Linux binary archives and `checksums.txt`; use those when Go is not installed locally and verify the archive checksum before use. Go installs use the module proxy and checksum database. The generated workflow pins the reviewed tool version. See [the release configuration](.goreleaser.yaml).
@@ -147,7 +147,7 @@ locally with the same behavior:
 kamal-autodeploy preview --base BASE_COMMIT_SHA --head PR_HEAD_SHA
 ```
 
-After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.1` and
+After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.2` and
 review the generated workflow to add Kamal output capture, a failure job
 summary and failed-step reporting. For Upstate receipts with configuration
 snapshots, optional failure excerpts and failed-step reports, add
@@ -223,7 +223,7 @@ In CI, a git-ignored secrets file (`.kamal/secrets.rails`) is written with `NAME
 If the project is connected to Upstate (committed `.upstate/*.json` and managed Kamal hooks), CI deploys can produce full Upstate receipts:
 
 ```sh
-kamal-autodeploy init --upstate-cli 0.2.53   # pins the upstate CLI version + SHA-256 from Upstate-run/cli-releases
+kamal-autodeploy init --upstate-cli 0.2.74   # pins the upstate CLI version + SHA-256 from Upstate-run/cli-releases
 kamal-autodeploy provision                   # offers to store the environment's hook token (interactive yes only)
 ```
 
@@ -240,6 +240,8 @@ With Upstate receipts configured and a verified Upstate CLI 0.2.44 or newer inst
 Coverage limits: the capture sits in the Kamal step only (not in verification, SSH checks or other steps), and a runner that is killed outright produces no finalize step.
 
 **Failed Kamal step.** With Upstate CLI 0.2.53 or newer pinned (and a Kamal Autodeploy release that includes it), the workflow adds a step after the finalize step that runs only when the Kamal step failed. It runs `upstate hook failed`, which tells Upstate the exit status of this run (nothing else), so the receipt reads "Deployment failed" within about a minute instead of waiting out the verification deadline. It is best effort: a missing token, an older CLI or an older server is a notice and never changes the job result. Runs that succeed are unchanged.
+
+**Who shipped.** With Upstate CLI 0.2.74 or newer pinned, deploys (not rollbacks) add a step before Kamal that looks up the pull request of the deployed commit and passes its author and merger GitHub logins to Upstate, so the receipt shows who shipped. It reads pull requests with the `pull-requests: read` permission on the deploy job, sends logins only (never emails) and is best effort: a failed lookup leaves the values empty and never affects the deploy.
 
 **Regeneration.** Existing workflows are unchanged until you regenerate: set `tool_version` to a release that includes this (or run `kamal-autodeploy init` from one), review the diff, commit it, and merge. Older pins keep the previous, uncaptured Kamal step, and the `log_excerpt` input is only added for workflows that configure Upstate receipts with CLI 0.2.44 or newer.
 

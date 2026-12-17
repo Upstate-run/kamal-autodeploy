@@ -118,7 +118,7 @@ func TestOutputKeyCollisionsAndReservedNames(t *testing.T) {
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "collide") {
 		t.Errorf("api-web and api_web must collide: %v", err)
 	}
-	for _, name := range []string{"ACTION", "DEPLOY_SHA", "ROLLBACK_VERSION", "UPSTATE_HOOK_TOKEN", "UPSTATE_OPERATION_ID", "RUNNER_TEMP", "KAMAL_AUTODEPLOY_SSH_KEY"} {
+	for _, name := range []string{"ACTION", "DEPLOY_SHA", "ROLLBACK_VERSION", "UPSTATE_PR_AUTHOR", "UPSTATE_PR_MERGER", "UPSTATE_HOOK_TOKEN", "UPSTATE_OPERATION_ID", "RUNNER_TEMP", "KAMAL_AUTODEPLOY_SSH_KEY"} {
 		raw := strings.Replace(valid, "secrets: [RAILS_MASTER_KEY]", "secrets: ["+name+"]", 1)
 		if _, err := Parse([]byte(raw)); err == nil {
 			t.Errorf("%s must be reserved", name)
