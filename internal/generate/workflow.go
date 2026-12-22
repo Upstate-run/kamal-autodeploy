@@ -616,15 +616,21 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 		w.l(12, `%s || echo "::notice::Upstate configuration snapshot skipped; the receipt will show no configuration evidence."`, snapshot)
 		w.l(10, "fi")
 	}
+	rollback := []string{fmt.Sprintf(`    %s rollback "$ROLLBACK_VERSION"%s ;;`, execution, args)}
+	if config.SupportsRollbackCheckVersion(c.ToolVersion) {
+		rollback = checkedRollback(u, execution, args)
+	}
 	caseLines := []string{
 		`case "$ACTION" in`,
 		fmt.Sprintf(`  deploy) %s deploy%s --version="$DEPLOY_SHA" ;;`, execution, args),
 		`  rollback)`,
 		`    [[ "$ROLLBACK_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "::error::invalid rollback version"; exit 1; }`,
-		fmt.Sprintf(`    %s rollback "$ROLLBACK_VERSION"%s ;;`, execution, args),
+	}
+	caseLines = append(caseLines, rollback...)
+	caseLines = append(caseLines,
 		`  *) echo "::error::unknown action $ACTION"; exit 1 ;;`,
 		`esac`,
-	}
+	)
 	if config.SupportsFailureExcerptVersion(c.ToolVersion) {
 		for _, line := range CaptureScript(u.ID, caseLines) {
 			w.l(10, "%s", line)
@@ -675,6 +681,64 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 		w.l(10, "rm -f %s", shellQuote(u.SecretsFile))
 	}
 	w.l(0, "")
+}
+
+// rollbackUnavailable is what Kamal (1.8 to 2.12) prints, before exiting 0 without rolling
+// back, when a role on an app host has no container for the requested version. It leaves out
+// the version, which a wrapper may rewrite, and Kamal's colour codes surround the whole line.
+const rollbackUnavailable = "is not available as a container (use 'kamal app containers' for available versions)"
+
+// checkedRollback is the body of the rollback case: it runs Kamal, keeps a private copy of
+// each stream while still showing both live, and fails the step if Kamal exited 0 after
+// saying it could not roll back. Kamal's own non-zero status is returned unchanged.
+//
+// An exit of 0 passes only if both copies are complete and grep could read them; otherwise the
+// step fails as unchecked. That includes a rollback that worked but left a process holding a
+// stream open: a false failure gets looked at, a false success does not. The message is
+// searched for first, so a refusal already captured is reported as one.
+//
+// The check looks for that message rather than for proof of a rollback: Kamal's success
+// output differs between versions and verbosity settings, and asking the hosts afterwards
+// needs more SSH calls through a command that may be a wrapper.
+//
+// Each copy is made by a tee in a process substitution, not a pipe, so the wait for them can
+// be bounded when a process Kamal left running holds a stream open.
+func checkedRollback(u config.Unit, execution, args string) []string {
+	// execution is already shell-quoted for running; show the command as a person types it.
+	listing := u.Command + " app containers " + strings.Join(u.Args, " ")
+	if u.Command == "kamal" && u.Kamal == config.KamalBundler {
+		listing = "bundle exec " + listing
+	}
+	listing = strings.TrimSpace(listing)
+	// The end of both error messages, closing the echo's quoting.
+	next := shellQuote(listing) +
+		`". Then run the rollback again, or deploy. Automatic deploys of this unit stay stopped until a manual deploy succeeds."`
+	return []string{
+		`    rollback_out="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kamal-autodeploy-rollback.XXXXXX")" || { echo "::error::Nothing was rolled back: no temporary directory to check Kamal's output. Run the rollback again."; exit 1; }`,
+		`    trap 'rm -rf -- "$rollback_out"' EXIT`,
+		`    exec 6> >(tee "$rollback_out/stdout" && : > "$rollback_out/stdout.done")`,
+		`    exec 7> >(tee "$rollback_out/stderr" >&2 && : > "$rollback_out/stderr.done")`,
+		`    set +e`,
+		fmt.Sprintf(`    %s rollback "$ROLLBACK_VERSION"%s >&6 2>&7 6>&- 7>&-`, execution, args),
+		`    rollback_status=$?`,
+		`    set -e`,
+		`    exec 6>&- 7>&-`,
+		`    for _ in $(seq 1 300); do`,
+		`      if [ -e "$rollback_out/stdout.done" ] && [ -e "$rollback_out/stderr.done" ]; then break; fi`,
+		`      sleep 0.1`,
+		`    done`,
+		`    if [ "$rollback_status" -ne 0 ]; then exit "$rollback_status"; fi`,
+		`    rollback_found=0`,
+		fmt.Sprintf(`    grep -aqF -- %s "$rollback_out/stdout" "$rollback_out/stderr" || rollback_found=$?`, `"`+rollbackUnavailable+`"`),
+		`    if [ "$rollback_found" -eq 0 ]; then`,
+		`      echo "::error::The rollback did not complete: an app host has no container for version $ROLLBACK_VERSION, and the running version may be unknown. List the versions you can roll back to with: "` + next,
+		`      exit 1`,
+		`    fi`,
+		`    if [ "$rollback_found" -gt 1 ] || [ ! -e "$rollback_out/stdout.done" ] || [ ! -e "$rollback_out/stderr.done" ]; then`,
+		`      echo "::error::Could not check Kamal's output, so the result of the rollback to $ROLLBACK_VERSION and the running version are unknown. See what is on the hosts with: "` + next,
+		`      exit 1`,
+		`    fi ;;`,
+	}
 }
 
 func prefixAll(prefix string, xs []string) []string {

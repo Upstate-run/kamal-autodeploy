@@ -30,7 +30,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 ## Install
 
 ```sh
-go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.2
+go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.3
 ```
 
 Published releases also provide macOS/Linux binary archives and `checksums.txt`; use those when Go is not installed locally and verify the archive checksum before use. Go installs use the module proxy and checksum database. The generated workflow pins the reviewed tool version. See [the release configuration](.goreleaser.yaml).
@@ -147,7 +147,7 @@ locally with the same behavior:
 kamal-autodeploy preview --base BASE_COMMIT_SHA --head PR_HEAD_SHA
 ```
 
-After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.2` and
+After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.3` and
 review the generated workflow to add Kamal output capture, a failure job
 summary and failed-step reporting. For Upstate receipts with configuration
 snapshots, optional failure excerpts and failed-step reports, add
@@ -193,7 +193,7 @@ With the Upstate CLI, `upstate deploy <unit>` and `upstate rollback <unit> <vers
 
 - **Deploy now** deploys the newest commit on main with passing required CI, even without changes.
 - **Rollback** runs `<command> rollback <version>` from main's config. Afterwards the unit is **held**: automatic deploys skip it (they would redeploy the code you rolled back) until a manual deploy.
-- **A failed rollback** leaves the running version unknown: automatic deploys stop for that unit and the run fails with an attention message until a manual deploy or a successful rollback.
+- **A failed rollback** leaves the running version unknown: automatic deploys stop for that unit until a manual deploy succeeds, and runs fail with an attention message until you deploy or a rollback succeeds. A rollback to a version that has no container on an app host also counts as failed (tool v1.2.3 or newer).
 - Deploys run outside this workflow (from a laptop) are not seen; the baseline stays the last deploy this workflow recorded, and the next automatic deploy may replace what you deployed by hand.
 
 ## SSH and secrets
