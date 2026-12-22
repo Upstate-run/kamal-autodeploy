@@ -184,17 +184,28 @@ func render(c *config.Config) string {
 	}
 	w.l(2, "workflow_dispatch:")
 	w.l(4, "inputs:")
+	recovery := config.SupportsRecoveryVersion(c.ToolVersion)
 	w.l(6, "action:")
-	w.l(8, "description: \"deploy: deploy the unit now; rollback: roll the unit back to version; doctor: SSH check only\"")
-	w.l(8, "type: choice")
-	w.l(8, "options: [deploy, rollback, doctor]")
+	if recovery {
+		w.l(8, "description: \"deploy: deploy the unit now; rollback: roll the unit back to version; redeploy: deploy version's image from the registry without building; rebuild: build and deploy version's commit; doctor: SSH check only\"")
+		w.l(8, "type: choice")
+		w.l(8, "options: [deploy, rollback, redeploy, rebuild, doctor]")
+	} else {
+		w.l(8, "description: \"deploy: deploy the unit now; rollback: roll the unit back to version; doctor: SSH check only\"")
+		w.l(8, "type: choice")
+		w.l(8, "options: [deploy, rollback, doctor]")
+	}
 	w.l(8, "default: deploy")
 	w.l(6, "unit:")
 	w.l(8, "description: Deployment unit")
 	w.l(8, "type: choice")
 	w.l(8, "options: [%s]", strings.Join(ids, ", "))
 	w.l(6, "version:")
-	w.l(8, "description: Version to roll back to (rollback only; usually a full commit SHA)")
+	if recovery {
+		w.l(8, "description: Version for rollback (usually a full commit SHA), redeploy or rebuild (full 40-character SHA)")
+	} else {
+		w.l(8, "description: Version to roll back to (rollback only; usually a full commit SHA)")
+	}
 	w.l(8, "type: string")
 	w.l(8, "required: false")
 	if config.SupportsFailureExcerptVersion(c.ToolVersion) && c.Upstate.SupportsFailureExcerpt() {
@@ -390,6 +401,10 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	w.l(4, "permissions:")
 	w.l(6, "contents: read")
 	w.l(6, "deployments: write")
+	if config.SupportsRecoveryVersion(c.ToolVersion) {
+		// Read-only: a redeploy or rebuild rechecks the commit's CI right before Kamal.
+		w.l(6, "actions: read")
+	}
 	if u.RegistryPassword == config.RegistryGitHubToken {
 		w.l(6, "packages: write")
 	}
@@ -426,10 +441,20 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	if !c.Automatic() {
 		activationArg = " --activation " + shellQuote(config.ActivationManual)
 	}
-	w.l(8, `run: kamal-autodeploy guard --unit %s --environment %s --branch %s --action "$ACTION" --sha "$DEPLOY_SHA" --baseline "$BASELINE" --automatic-head "$AUTOMATIC_HEAD"%s --version "$ROLLBACK_VERSION" --run-url "$RUN_URL"`, u.ID, u.Environment, shellQuote(c.Branch), activationArg)
+	requireArgs := ""
+	if config.SupportsRecoveryVersion(c.ToolVersion) {
+		for _, name := range u.Requires {
+			wf, _ := c.Workflow(name)
+			requireArgs += " --require " + shellQuote(wf.Path)
+		}
+	}
+	w.l(8, `run: kamal-autodeploy guard --unit %s --environment %s --branch %s --action "$ACTION" --sha "$DEPLOY_SHA" --baseline "$BASELINE" --automatic-head "$AUTOMATIC_HEAD"%s --version "$ROLLBACK_VERSION"%s --run-url "$RUN_URL"`, u.ID, u.Environment, shellQuote(c.Branch), activationArg, requireArgs)
 
 	proceed := "steps.guard.outputs.proceed == 'true'"
 	kamalRuns := proceed + " && (env.ACTION == 'deploy' || env.ACTION == 'rollback')"
+	if config.SupportsRecoveryVersion(c.ToolVersion) {
+		kamalRuns = proceed + " && (env.ACTION == 'deploy' || env.ACTION == 'rollback' || env.ACTION == 'redeploy' || env.ACTION == 'rebuild')"
+	}
 	w.l(6, "- name: Set up Ruby and Kamal")
 	w.l(8, "if: ${{ %s }}", kamalRuns)
 	w.l(8, "uses: %s", SetupRubyAction)
@@ -623,9 +648,14 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	caseLines := []string{
 		`case "$ACTION" in`,
 		fmt.Sprintf(`  deploy) %s deploy%s --version="$DEPLOY_SHA" ;;`, execution, args),
+	}
+	if config.SupportsRecoveryVersion(c.ToolVersion) {
+		caseLines = append(caseLines, recoveryCases(execution, args)...)
+	}
+	caseLines = append(caseLines,
 		`  rollback)`,
 		`    [[ "$ROLLBACK_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "::error::invalid rollback version"; exit 1; }`,
-	}
+	)
 	caseLines = append(caseLines, rollback...)
 	caseLines = append(caseLines,
 		`  *) echo "::error::unknown action $ACTION"; exit 1 ;;`,
@@ -681,6 +711,34 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 		w.l(10, "rm -f %s", shellQuote(u.SecretsFile))
 	}
 	w.l(0, "")
+}
+
+// recoveryCases are the redeploy and rebuild arms. A rebuild is the ordinary deploy command
+// with the older commit checked out.
+//
+// A redeploy passes --skip-push, so nothing is built. It first checks from the runner that
+// the registry has the tag: Kamal removes a host's copy of an image (`docker image rm
+// --force`) before it pulls, so a missing tag would otherwise cost the hosts the image a
+// rollback needs. The image name comes from `config`, Kamal's own resolution of the config
+// file, destination and ERB; that output is only read, never printed. `registry login
+// --skip-remote` logs the runner in without connecting to a host or running hooks.
+func recoveryCases(execution, args string) []string {
+	const unchanged = `No host was changed. Use action=rebuild to build this commit, or fix the cause and redeploy again. Automatic deploys of this unit stay stopped until a manual deploy succeeds."; exit 1; }`
+	return []string{
+		`  redeploy)`,
+		fmt.Sprintf(`    redeploy_image="$(%s config%s --version="$DEPLOY_SHA" 2>/dev/null | sed -n 's/^:absolute_image: //p')" || redeploy_image=""`, execution, args),
+		`    redeploy_image_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]*$'`,
+		`    [[ "$redeploy_image" =~ $redeploy_image_pattern && "$redeploy_image" == *":$DEPLOY_SHA" ]] || { echo "::error::Kamal's config command did not give the image name for $DEPLOY_SHA, so the registry could not be checked. ` + unchanged,
+		`    [[ "$redeploy_image" != localhost[:/]* ]] || { echo "::error::This unit's registry runs on the GitHub runner, which starts empty. ` + unchanged,
+		fmt.Sprintf(`    %s registry login --skip-remote%s || { echo "::error::The runner could not log in to the registry, so the image for $DEPLOY_SHA could not be checked. `, execution, args) + unchanged,
+		`    docker buildx imagetools inspect "$redeploy_image" > /dev/null || { echo "::error::The image for $DEPLOY_SHA is not in the registry, or the registry could not be asked (see the error above). ` + unchanged,
+		fmt.Sprintf(`    %s deploy%s --skip-push --version="$DEPLOY_SHA" || {`, execution, args),
+		`      redeploy_status=$?`,
+		`      echo "::error::The redeploy of $DEPLOY_SHA failed and nothing was built. The registry had the image, but if a host failed to pull it, Kamal had already removed that host's copy, and a rollback to this version may no longer work there. Automatic deploys of this unit stay stopped until a manual deploy succeeds."`,
+		`      exit "$redeploy_status"`,
+		`    } ;;`,
+		fmt.Sprintf(`  rebuild) %s deploy%s --version="$DEPLOY_SHA" ;;`, execution, args),
+	}
 }
 
 // rollbackUnavailable is what Kamal (1.8 to 2.12) prints, before exiting 0 without rolling
@@ -971,12 +1029,16 @@ func renderFinalizeOutput(w *writer, c *config.Config, u config.Unit, kamalRuns 
 // renderWhoShipped names the pull request author and merger of the deployed commit so the
 // Upstate CLI can record who shipped. Best effort: any failure leaves the values empty and
 // never affects the deploy. Logins only, never emails. Rollbacks are skipped, because the
-// deployed commit is not what a rollback ships.
+// deployed commit is not what a rollback ships. A redeploy or rebuild ships that commit.
 func renderWhoShipped(w *writer, c *config.Config, kamalRuns string) {
 	w.l(6, "- name: Look up who shipped (pull request author and merger)")
 	w.l(8, "continue-on-error: true")
 	w.l(8, "timeout-minutes: 2")
-	w.l(8, "if: ${{ %s && env.ACTION == 'deploy' && vars.%s != '' }}", kamalRuns, UpstateEnvVar)
+	action := "env.ACTION == 'deploy'"
+	if config.SupportsRecoveryVersion(c.ToolVersion) {
+		action = "env.ACTION != 'rollback'"
+	}
+	w.l(8, "if: ${{ %s && %s && vars.%s != '' }}", kamalRuns, action, UpstateEnvVar)
 	w.l(8, "env:")
 	w.l(10, "GH_TOKEN: ${{ github.token }}")
 	w.l(10, "GH_ENTERPRISE_TOKEN: ${{ github.token }}")

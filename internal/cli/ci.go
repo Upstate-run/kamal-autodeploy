@@ -85,8 +85,12 @@ func selectCommand(e *Env, args []string) error {
 		}
 		switch *action {
 		case selection.ActionDeploy, selection.ActionRollback, selection.ActionDoctor:
+		case selection.ActionRedeploy, selection.ActionRebuild:
+			if !config.SupportsRecoveryVersion(cfg.ToolVersion) {
+				return errors.New(*action + " needs a newer tool_version; update it and run kamal-autodeploy init")
+			}
 		default:
-			return errors.New("action must be deploy, rollback or doctor")
+			return errors.New("action must be deploy, rollback, redeploy, rebuild or doctor")
 		}
 	}
 	client, err := ciClient(e)
@@ -149,8 +153,10 @@ func guardCommand(e *Env, args []string) error {
 	activation := f.String("activation", config.ActivationAutomatic, "")
 	version := f.String("version", "", "")
 	runURL := f.String("run-url", "", "")
+	var require []string
+	f.Func("require", "", func(path string) error { require = append(require, path); return nil })
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
-		return errors.New("usage: kamal-autodeploy guard --unit U --environment E --branch B --action A --sha SHA [--baseline SHA] [--automatic-head SHA] [--activation manual|automatic] [--version V] [--run-url URL]")
+		return errors.New("usage: kamal-autodeploy guard --unit U --environment E --branch B --action A --sha SHA [--baseline SHA] [--automatic-head SHA] [--activation manual|automatic] [--version V] [--require WORKFLOW_PATH]... [--run-url URL]")
 	}
 	if !config.ValidID(*unitID) || *environment == "" || *branch == "" {
 		return errors.New("guard needs --unit, --environment and --branch")
@@ -161,6 +167,9 @@ func guardCommand(e *Env, args []string) error {
 	if *action == selection.ActionRollback && !selection.ValidVersion(*version) {
 		return errors.New("invalid rollback version")
 	}
+	if selection.IsRecovery(*action) && (*version != *sha || len(require) == 0) {
+		return errors.New(*action + " needs --version equal to --sha and at least one --require")
+	}
 	client, err := ciClient(e)
 	if err != nil {
 		return err
@@ -170,8 +179,13 @@ func guardCommand(e *Env, args []string) error {
 		return errors.New("activation must be manual or automatic")
 	}
 	cfg := &config.Config{Branch: *branch, Activation: *activation}
+	// The unit's required CI, by workflow path, for the recheck a redeploy or rebuild gets.
+	for _, path := range require {
+		cfg.CI = append(cfg.CI, config.Workflow{Name: path, Path: path})
+		unit.Requires = append(unit.Requires, path)
+	}
 	runID := e.Getenv("GITHUB_RUN_ID")
-	d := selection.Decision{Unit: unit.ID, Action: *action, SHA: *sha, Baseline: *baseline, Version: *version, AutomaticHead: *automaticHead}
+	d := selection.Decision{Unit: unit.ID, Action: *action, SHA: *sha, Baseline: *baseline, Version: *version, AutomaticHead: *automaticHead, Repo: client.Repo, Rerun: isRerun(e)}
 	res, err := selection.Guard(client, cfg, unit, d, runID, *runURL)
 	if err != nil {
 		return err
@@ -184,7 +198,22 @@ func guardCommand(e *Env, args []string) error {
 	if !res.Proceed {
 		_ = e.appendFile("GITHUB_STEP_SUMMARY", fmt.Sprintf("**%s:** not deployed: %s\n", unit.ID, mdEscape(res.Reason)))
 	}
+	if res.Proceed && selection.IsRecovery(*action) {
+		if err := e.appendFile("GITHUB_STEP_SUMMARY", fmt.Sprintf("**%s:** %s of %s. Nothing reverses database migrations, and the normal Kamal deploy hooks run.\n", unit.ID, *action, shortSHA(*sha))); err != nil {
+			return err
+		}
+	}
 	return e.appendFile("GITHUB_OUTPUT", out)
+}
+
+// isRerun reports whether this is a second or later attempt of a workflow run. Inside
+// Actions an attempt number that is missing or unreadable counts as one.
+func isRerun(e *Env) bool {
+	if e.Getenv("GITHUB_ACTIONS") != "true" && e.Getenv("GITHUB_RUN_ID") == "" {
+		return false
+	}
+	attempt, err := strconv.Atoi(e.Getenv("GITHUB_RUN_ATTEMPT"))
+	return err != nil || attempt != 1
 }
 
 func recordCommand(e *Env, args []string) error {

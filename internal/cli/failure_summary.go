@@ -582,6 +582,7 @@ var knownErrorPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`Error: target failed to become healthy.*`),
 	regexp.MustCompile(`Lock failed.*`),
 	regexp.MustCompile(`Deploy lock already in place.*`),
+	regexp.MustCompile(`The app version '[A-Za-z0-9._-]{1,128}' is not available as a container.*`),
 }
 
 // knownErrorLine returns the matched message of an (already redacted) line, capped.

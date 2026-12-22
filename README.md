@@ -20,6 +20,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 - [Batch merges and PR previews](#batch-merges-and-pr-previews)
 - [Configuration](#configuration)
 - [Manual deploy and rollback](#manual-deploy-and-rollback)
+- [Redeploy an image or rebuild a commit](#redeploy-an-image-or-rebuild-a-commit)
 - [SSH and secrets](#ssh-and-secrets)
 - [Optional: Upstate receipts](#optional-upstate-receipts)
 - [Private hosts](#private-hosts)
@@ -30,7 +31,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 ## Install
 
 ```sh
-go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.3
+go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.4
 ```
 
 Published releases also provide macOS/Linux binary archives and `checksums.txt`; use those when Go is not installed locally and verify the archive checksum before use. Go installs use the module proxy and checksum database. The generated workflow pins the reviewed tool version. See [the release configuration](.goreleaser.yaml).
@@ -105,7 +106,7 @@ The generated workflow has one `select` job and one deploy job per unit. Manual 
 
 Automatic failures are not retried by another CI completion for the same unit, deploy version and observed branch head. The serialized deploy guard checks GitHub Deployment records and prints why the duplicate attempt was skipped. Push a new commit or dispatch `action=deploy` for that unit to retry. A new docs-only commit can retry an older eligible version when that unit's CI is path-filtered. Explicit manual requests remain retryable; records from older tool versions without an automatic attempt key do not suppress work. Required CI must still pass before any attempt is created.
 
-Scenarios covered by tests (`internal/selection`): first deploy, single config, destination overlays, two standalone configs with wrappers, shared host, docs-only, Rails-only, Edge-only, migration/shared paths, two rapid merges, queued-run replacement, CI failure (and skipped/cancelled CI), failed deploy then docs merge, partial success, manual deploy, rollback and hold, recovery after a failed rollback, stale runs, force-push, renames and deletes, path-filtered and absent CI, fork and pull-request runs, GitHub API errors and pagination.
+Scenarios covered by tests (`internal/selection`): first deploy, single config, destination overlays, two standalone configs with wrappers, shared host, docs-only, Rails-only, Edge-only, migration/shared paths, two rapid merges, queued-run replacement, CI failure (and skipped/cancelled CI), failed deploy then docs merge, partial success, manual deploy, rollback and hold, redeploy and rebuild, recovery after a failed rollback, stale runs, force-push, renames and deletes, path-filtered and absent CI, fork and pull-request runs, GitHub API errors and pagination.
 
 ## Batch merges and PR previews
 
@@ -147,7 +148,7 @@ locally with the same behavior:
 kamal-autodeploy preview --base BASE_COMMIT_SHA --head PR_HEAD_SHA
 ```
 
-After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.3` and
+After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.4` and
 review the generated workflow to add Kamal output capture, a failure job
 summary and failed-step reporting. For Upstate receipts with configuration
 snapshots, optional failure excerpts and failed-step reports, add
@@ -182,7 +183,7 @@ Path patterns are relative to the repository root. `*.md` matches only root-leve
 
 ## Manual deploy and rollback
 
-The workflow takes `workflow_dispatch` inputs `action` (`deploy`, `rollback`, `doctor`), `unit` and `version`:
+The workflow takes `workflow_dispatch` inputs `action` (`deploy`, `rollback`, `redeploy`, `rebuild`, `doctor`), `unit` and `version`:
 
 ```sh
 gh workflow run kamal-autodeploy.yml -f action=deploy -f unit=rails
@@ -195,6 +196,23 @@ With the Upstate CLI, `upstate deploy <unit>` and `upstate rollback <unit> <vers
 - **Rollback** runs `<command> rollback <version>` from main's config. Afterwards the unit is **held**: automatic deploys skip it (they would redeploy the code you rolled back) until a manual deploy.
 - **A failed rollback** leaves the running version unknown: automatic deploys stop for that unit until a manual deploy succeeds, and runs fail with an attention message until you deploy or a rollback succeeds. A rollback to a version that has no container on an app host also counts as failed (tool v1.2.3 or newer).
 - Deploys run outside this workflow (from a laptop) are not seen; the baseline stays the last deploy this workflow recorded, and the next automatic deploy may replace what you deployed by hand.
+
+## Redeploy an image or rebuild a commit
+
+Rollback needs a container for the old version on every app host, and the image that container uses. When a host no longer has them, two other actions can put an older commit back (tool v1.2.4 or newer):
+
+```sh
+gh workflow run kamal-autodeploy.yml -f action=redeploy -f unit=rails -f version=<full commit sha>
+gh workflow run kamal-autodeploy.yml -f action=rebuild -f unit=rails -f version=<full commit sha>
+```
+
+`redeploy` runs `<command> deploy --skip-push --version=<sha>`. Kamal pulls that tag from your registry onto every app host and deploys it, and nothing is built. Before that, the job logs the runner in to the registry and checks that the tag exists. If the tag is missing, or the registry cannot be asked from the runner, the run fails without changing a host. Kamal removes a host's copy of the image before it pulls, so if a pull fails on a host after this check, a rollback to that version may no longer work there. `rebuild` builds the commit and deploys it as `--version=<sha>`. The new image replaces any image already tagged with that SHA, and it may differ from the one you ran before if your build is not fully pinned.
+
+Both need a full 40-character SHA of a commit on main whose required CI workflows passed. The deploy job checks this again just before Kamal, and refuses a re-run of either action: dispatch it again. GitHub eventually deletes old workflow runs, and a commit whose runs are gone is refused. Kamal configuration, hooks, wrapper and `Gemfile.lock` come from that commit. The unit definition and the workflow come from main.
+
+Only the unit you name runs. Neither action reverses database migrations, so check that the older code works with your current schema. Your Kamal hooks run as in any deploy, including any that run migrations. Afterwards the unit is held as after a rollback until a manual deploy (`action=deploy`) succeeds. A failed run holds it as a failed rollback does, even when the cause was a missing image and no container changed. Re-running an earlier deploy job does not deploy a held unit. Dispatch `action=deploy` instead.
+
+A redeploy cannot work with a registry on the GitHub runner (`registry.server: localhost`), because the runner starts empty. Use `rebuild` there.
 
 ## SSH and secrets
 
@@ -233,15 +251,15 @@ The hook token is Upstate's own report-only credential, scoped to one environmen
 
 Workflows generated with a tool version that supports it (`tool_version` v1.1.0 or later, or a commit pseudo-version that includes this change) also capture each unit's Kamal output, per stream, while it still prints live in the step log. The Kamal step keeps Kamal's exact exit status (pipe failures included), never fails because capturing failed (without a writable temporary directory Kamal runs uncaptured), and stores the capture in a private temporary directory that is removed afterwards.
 
-An always-run step then runs `kamal-autodeploy failure-summary`: when Kamal failed or was interrupted it writes structured facts to the run's job summary (`$GITHUB_STEP_SUMMARY`): the phase (`deploy` or `rollback`), the exit status, the duration and at most five lines that match an explicit allowlist of known Kamal and Docker error messages. It never copies raw Kamal output into the summary. A matched line is cut to the matched message (at most 200 bytes) and still passes through redaction of known secrets, private key blocks and common token formats. The allowlist covers `ERROR (SSHKit::...)` style Kamal errors, `docker: Error response from daemon: ...`, `ERROR: failed to solve: ...`, `Health check against ... failed`, `Error: target failed to become healthy`, `Lock failed` and `Deploy lock already in place`. The secrets mapped into the step are redacted whatever their names or lengths. Everything else is summarised as "See the job log for full output."; the full log stays in the step log. This needs no Upstate. The step runs whenever the Kamal step ran: if capture was unavailable (for example no writable temporary directory) the summary says "No captured output was available.", the Upstate notification is links and metadata only, and Kamal's own exit status is untouched.
+An always-run step then runs `kamal-autodeploy failure-summary`: when Kamal failed or was interrupted it writes structured facts to the run's job summary (`$GITHUB_STEP_SUMMARY`): the phase (`deploy`, `rollback`, `redeploy` or `rebuild`), the exit status, the duration and at most five lines that match an explicit allowlist of known Kamal and Docker error messages. It never copies raw Kamal output into the summary. A matched line is cut to the matched message (at most 200 bytes) and still passes through redaction of known secrets, private key blocks and common token formats. The allowlist covers `ERROR (SSHKit::...)` style Kamal errors, `docker: Error response from daemon: ...`, `ERROR: failed to solve: ...`, `Health check against ... failed`, `Error: target failed to become healthy`, `Lock failed` and `Deploy lock already in place`. The secrets mapped into the step are redacted whatever their names or lengths. Everything else is summarised as "See the job log for full output."; the full log stays in the step log. This needs no Upstate. The step runs whenever the Kamal step ran: if capture was unavailable (for example no writable temporary directory) the summary says "No captured output was available.", the Upstate notification is links and metadata only, and Kamal's own exit status is untouched.
 
-With Upstate receipts configured and a verified Upstate CLI 0.2.44 or newer installed by the workflow, the same step also runs `upstate hook excerpt`. The receipt links to the exact job step of this run (GitHub's `job.check_run_id`, which needs no extra permission) and records the run, job, workflow and attempt. If GitHub does not provide that job ID (for example on GitHub Enterprise Server), the receipt links to the run attempt instead and the job log prints a notice. Never a guessed ID. Upstate never stores full deploy logs. When an Upstate account owner or admin enables failure excerpts (off by default, Pro and Team), the CLI sends only allowlisted Kamal and Docker lines from the end of each stream, with redaction applied. Upstate keeps excerpts for 30 days when the receipt ends needs attention or incomplete, and discards them when the deployment verifies. Each unit invocation gets its own excerpt, bound to the operation ID `kamal-autodeploy-<run id>-<attempt>-<unit>` that the Upstate hooks already use. A run can opt out with the `log_excerpt` workflow input (`false`), which sends links and metadata only. Excerpt reporting is non-blocking. An older server without the endpoint or a missing token can skip the excerpt without affecting the deploy. The step number is computed when the workflow is generated, from the position of the Kamal deploy step in the unit job ("Set up job" is step 1), so the link opens the Kamal step without the `actions: read` permission this deploy job deliberately does not hold. The anchor is omitted whenever the job layout would make that number uncertain.
+With Upstate receipts configured and a verified Upstate CLI 0.2.44 or newer installed by the workflow, the same step also runs `upstate hook excerpt`. The receipt links to the exact job step of this run (GitHub's `job.check_run_id`, which needs no extra permission) and records the run, job, workflow and attempt. If GitHub does not provide that job ID (for example on GitHub Enterprise Server), the receipt links to the run attempt instead and the job log prints a notice. Never a guessed ID. Upstate never stores full deploy logs. When an Upstate account owner or admin enables failure excerpts (off by default, Pro and Team), the CLI sends only allowlisted Kamal and Docker lines from the end of each stream, with redaction applied. Upstate keeps excerpts for 30 days when the receipt ends needs attention or incomplete, and discards them when the deployment verifies. Each unit invocation gets its own excerpt, bound to the operation ID `kamal-autodeploy-<run id>-<attempt>-<unit>` that the Upstate hooks already use. A run can opt out with the `log_excerpt` workflow input (`false`), which sends links and metadata only. Excerpt reporting is non-blocking. An older server without the endpoint or a missing token can skip the excerpt without affecting the deploy. The step number is computed when the workflow is generated, from the position of the Kamal deploy step in the unit job ("Set up job" is step 1), so the link needs no API call. The anchor is omitted whenever the job layout would make that number uncertain.
 
 Coverage limits: the capture sits in the Kamal step only (not in verification, SSH checks or other steps), and a runner that is killed outright produces no finalize step.
 
 **Failed Kamal step.** With Upstate CLI 0.2.53 or newer pinned (and a Kamal Autodeploy release that includes it), the workflow adds a step after the finalize step that runs only when the Kamal step failed. It runs `upstate hook failed`, which tells Upstate the exit status of this run (nothing else), so the receipt reads "Deployment failed" within about a minute instead of waiting out the verification deadline. It is best effort: a missing token, an older CLI or an older server is a notice and never changes the job result. Runs that succeed are unchanged.
 
-**Who shipped.** With Upstate CLI 0.2.74 or newer pinned, deploys (not rollbacks) add a step before Kamal that looks up the pull request of the deployed commit and passes its author and merger GitHub logins to Upstate, so the receipt shows who shipped. It reads pull requests with the `pull-requests: read` permission on the deploy job, sends logins only (never emails) and is best effort: a failed lookup leaves the values empty and never affects the deploy.
+**Who shipped.** With Upstate CLI 0.2.74 or newer pinned, deploys, redeploys and rebuilds (not rollbacks) add a step before Kamal that looks up the pull request of the deployed commit and passes its author and merger GitHub logins to Upstate, so the receipt shows who shipped. It reads pull requests with the `pull-requests: read` permission on the deploy job, sends logins only (never emails) and is best effort: a failed lookup leaves the values empty and never affects the deploy.
 
 **Regeneration.** Existing workflows are unchanged until you regenerate: set `tool_version` to a release that includes this (or run `kamal-autodeploy init` from one), review the diff, commit it, and merge. Older pins keep the previous, uncaptured Kamal step, and the `log_excerpt` input is only added for workflows that configure Upstate receipts with CLI 0.2.44 or newer.
 

@@ -36,7 +36,7 @@ What kamal-autodeploy protects, from whom, and where its guarantees end. It comp
 
 **Secret exposure.** Secret values are passed to `gh secret set` on stdin, never argv. The CI private key is generated in a 0700 temporary directory and deleted after it is stored. Imports read only literal values from git-ignored, untracked files, never source or evaluate them, and never print values. Existing secrets are not replaced without `--overwrite` and an interactive yes. In the workflow, each secret is mapped only into the Kamal step's environment, the written secrets file contains only `NAME=$NAME` references and is deleted afterwards, and the job summary contains SHAs, unit IDs and reasons only. The failure summary adds only the phase, exit status, duration and up to five allowlisted Kamal or Docker error messages (cut to the matched text and redacted); raw Kamal output never reaches it, so it does not depend on redaction to stay safe.
 
-**Excess token permissions.** The workflow sets `permissions: {}` and grants per job: `select` gets `contents: read`, `actions: read`, `deployments: read`; each deploy job gets `contents: read`, `deployments: write`, and `packages: write` only when GHCR uses `GITHUB_TOKEN`. Checkouts use `persist-credentials: false`.
+**Excess token permissions.** The workflow sets `permissions: {}` and grants per job: `select` gets `contents: read`, `actions: read`, `deployments: read`; each deploy job gets `contents: read`, `actions: read` (to recheck CI before a redeploy or rebuild), `deployments: write`, and `packages: write` only when GHCR uses `GITHUB_TOKEN`. Checkouts use `persist-credentials: false`.
 
 **Supply chain.** Actions are pinned to full commit SHAs of releases at least two weeks old. The tool is installed with `go install module@exact-version`, verified by the Go checksum database. The optional upstate CLI is downloaded over HTTPS from `Upstate-run/cli-releases` and checked against a SHA-256 pinned in the config at `init` time (read from that release's `checksums.txt`, so it protects against later tampering, not a malicious release). Kamal comes from your Gemfile.lock or an exact `gem install -v`.
 
@@ -69,6 +69,36 @@ accessing secrets and leaves reviewer protections intact. Environment names are 
 case-insensitively. A failed recovery deploy never clears a failed-rollback hold.
 
 **Direct invocation and activation.** Direct Kamal mode validates its complete config/destination arguments and the selected checkout's static hosts without interpreting or executing an unused laptop wrapper. Arbitrary extra direct arguments are rejected; wrapper mode keeps its existing bounded verification. New configurations are manually activated: the workflow omits CI-completion triggers and rejects automatic work before deployment, while explicit dispatch still requires green CI and preserves unit ordering. Omitted activation in existing configurations retains their prior automatic behavior. Publishing activation changes does not cancel older jobs already running; operators must manage those jobs explicitly when pausing a live deployment queue.
+
+## Redeploy and rebuild
+
+Both actions accept one input, a full 40-character commit SHA. Selection refuses it unless
+the commit is an ancestor of the deploy branch head and the unit's required workflows
+succeeded for it, the same CI rule as a deploy. The deploy job repeats both checks through
+the API after taking the concurrency lock, and refuses if a newer run has changed the unit. It also refuses any re-run (run attempt
+above 1, or unreadable), because a re-run keeps its run ID; dispatch again.
+Branches, tags, pull request heads and short SHAs are not accepted.
+
+Old code runs with today's secrets. Kamal configuration, hooks and wrappers come from the
+chosen commit, so a fault or credential leak fixed later is live again during the run and
+afterwards. The commit was on the deploy branch and passed CI, which is the existing trust
+boundary. Selected-checkout host pinning still applies.
+
+A redeploy trusts the registry tag. It runs whatever image carries the SHA, and anyone who
+can push to the registry can replace it; the check covers the commit, not the image digest.
+An image pushed by hand under that SHA is deployed too. A rebuild overwrites the tag.
+Kamal removes a host's copy of an image before pulling it, so the deploy job first asks the
+registry for the tag from the runner, using the image name from `<command> config` (read,
+never printed) and the login from `<command> registry login --skip-remote`. No host is
+contacted if that fails. The check cannot cover a tag deleted afterwards or a host that
+cannot pull; either can leave that host without the image.
+`--skip-push` is the only thing that keeps a redeploy from building, so a wrapper must pass
+its arguments through to Kamal.
+
+Either action leaves the unit held, and a later manual deploy releases it. The serialized
+guard also refuses a deploy job that was selected before the hold, and any re-run of a
+deploy job while the unit is held (after a rollback too). Dispatch `action=deploy` to deploy
+it. Database migrations are not reversed.
 
 ## Optional Tailscale transport
 

@@ -5,8 +5,9 @@
 //
 // The rules, in order, for an automatic (workflow_run) run:
 //
-//  1. A rollback that did not succeed is the newest attempt: stop, needs a person.
-//  2. The newest successful deploy is a rollback: the unit is held until a manual deploy.
+//  1. A rollback, redeploy or rebuild that did not succeed is the newest attempt: stop,
+//     needs a person.
+//  2. The newest successful deploy is one of those: the unit is held until a manual deploy.
 //  3. Pick the newest commit on the branch's first-parent chain (at most MaxCandidates,
 //     limited to the inspected history) that is newer than the baseline and whose required
 //     CI workflows all succeeded. Pending, failed, skipped or absent CI is never success.
@@ -21,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Upstate-run/kamal-autodeploy/internal/config"
@@ -35,9 +37,18 @@ const MaxCandidates = 25
 const (
 	ActionDeploy   = "deploy"
 	ActionRollback = "rollback"
+	ActionRedeploy = "redeploy"
+	ActionRebuild  = "rebuild"
 	ActionDoctor   = "doctor"
 	ActionSkip     = "skip"
 )
+
+// IsRecovery reports whether an action puts a chosen version back without rolling back
+// containers: redeploy an image from the registry, or rebuild a commit.
+func IsRecovery(action string) bool { return action == ActionRedeploy || action == ActionRebuild }
+
+// holds reports whether an action leaves its unit held until a manual deploy succeeds.
+func holds(kind string) bool { return kind == ActionRollback || IsRecovery(kind) }
 
 // API is the GitHub surface selection reads. *github.Client implements it.
 type API interface {
@@ -71,6 +82,11 @@ type Decision struct {
 	Reason        string `json:"reason"`
 	// Attention is set when a person must act; the workflow's report job fails the run.
 	Attention string `json:"attention,omitempty"`
+	// Repo (owner/name) is set in the deploy job, where Guard rechecks CI for a recovery.
+	Repo string `json:"-"`
+	// Rerun is set in the deploy job for a second or later attempt of a workflow run. The
+	// run ID stays the same between attempts, so it cannot order them.
+	Rerun bool `json:"-"`
 }
 
 // State is a unit's deployed state as recorded in GitHub Deployments.
@@ -80,9 +96,16 @@ type State struct {
 	BaselineVersion string
 	// Unknown is true when the history was too long to find a successful deploy.
 	Unknown bool
-	// FailedRollback is true when a rollback has not been followed by a successful recovery.
-	FailedRollback bool
+	// FailedKind is the newest rollback, redeploy or rebuild that did not succeed and has not
+	// been followed by a successful deployment of any kind. Empty when there is none.
+	FailedKind string
+	// LatestRunID is the highest workflow run ID among the records read, newest first, down
+	// to and including the last successful one.
+	LatestRunID int64
 }
+
+// Held reports whether only an explicit request may change the unit.
+func (s State) Held() bool { return s.FailedKind != "" || holds(s.BaselineKind) }
 
 // ReadState walks the unit's deployments newest first until it finds a successful one.
 func ReadState(api API, unit config.Unit) (State, error) {
@@ -90,6 +113,9 @@ func ReadState(api API, unit config.Unit) (State, error) {
 	err := api.WalkDeployments(unit.Environment, config.DeploymentTask, func(d github.Deployment) error {
 		if d.Payload.Unit != unit.ID || !gitx.ValidSHA(d.SHA) {
 			return nil // not recorded by this tool for this unit
+		}
+		if run, err := strconv.ParseInt(d.Payload.RunID, 10, 64); err == nil && run > st.LatestRunID {
+			st.LatestRunID = run
 		}
 		states, err := api.States(d.ID)
 		if err != nil {
@@ -101,8 +127,8 @@ func ReadState(api API, unit config.Unit) (State, error) {
 				succeeded = true
 			}
 		}
-		if d.Payload.Kind == ActionRollback && !succeeded {
-			st.FailedRollback = true
+		if holds(d.Payload.Kind) && !succeeded && st.FailedKind == "" {
+			st.FailedKind = d.Payload.Kind
 		}
 		if succeeded {
 			st.Baseline, st.BaselineKind, st.BaselineVersion = d.SHA, d.Payload.Kind, d.Payload.Version
@@ -111,7 +137,7 @@ func ReadState(api API, unit config.Unit) (State, error) {
 		return nil
 	})
 	if errors.Is(err, github.ErrTruncated) {
-		return State{Unknown: true, FailedRollback: st.FailedRollback}, nil
+		return State{Unknown: true, FailedKind: st.FailedKind, LatestRunID: st.LatestRunID}, nil
 	}
 	return st, err
 }
@@ -241,8 +267,11 @@ func Select(in Input, api API, repo gitx.Repo) ([]Decision, error) {
 		if _, ok := in.Config.Unit(in.Unit); !ok {
 			return nil, errors.New("unknown dispatch unit")
 		}
-		if in.Action != ActionDeploy && in.Action != ActionRollback && in.Action != ActionDoctor {
+		if in.Action != ActionDeploy && in.Action != ActionRollback && in.Action != ActionDoctor && !IsRecovery(in.Action) {
 			return nil, errors.New("unknown dispatch action")
+		}
+		if IsRecovery(in.Action) && !config.SupportsRecoveryVersion(in.Config.ToolVersion) {
+			return nil, fmt.Errorf("action %s needs a newer tool_version; update it and run kamal-autodeploy init", in.Action)
 		}
 	}
 	if !gitx.ValidSHA(in.TriggerSHA) {
@@ -274,10 +303,13 @@ func Select(in Input, api API, repo gitx.Repo) ([]Decision, error) {
 		case "workflow_run":
 			d, err = automatic(in, unit, api, repo, ci, automaticCandidates, head, hold)
 		case "workflow_dispatch":
-			if unit.ID != in.Unit && in.Action != ActionDoctor {
+			if unit.ID != in.Unit && IsRecovery(in.Action) {
+				// A recovery changes only the unit it names; pending changes elsewhere wait.
+				d = Decision{Unit: unit.ID, Action: ActionSkip, Reason: in.Action + " runs only the requested unit"}
+			} else if unit.ID != in.Unit && in.Action != ActionDoctor {
 				d, err = automatic(in, unit, api, repo, ci, automaticCandidates, head, hold)
 			} else {
-				d, err = dispatch(in, unit, api, ci, candidates, head)
+				d, err = dispatch(in, unit, api, repo, ci, candidates, head)
 			}
 		default:
 			return nil, errors.New("unsupported event; only workflow_run and workflow_dispatch deploy")
@@ -306,13 +338,13 @@ func automatic(in Input, unit config.Unit, api API, repo gitx.Repo, ci *ciCache,
 		return d, err
 	}
 	d.Baseline = st.Baseline
-	if st.FailedRollback {
-		d.Reason = "the last rollback did not succeed, so the running version is unknown"
-		d.Attention = fmt.Sprintf("%s: last rollback failed; dispatch kamal-autodeploy with action=deploy or action=rollback for this unit", unit.ID)
+	if st.FailedKind != "" {
+		d.Reason = "the last " + st.FailedKind + " did not succeed, so the running version is unknown"
+		d.Attention = fmt.Sprintf("%s: last %s failed; dispatch kamal-autodeploy with action=deploy or action=%s for this unit", unit.ID, st.FailedKind, st.FailedKind)
 		return d, nil
 	}
-	if st.BaselineKind == ActionRollback {
-		d.Reason = fmt.Sprintf("held at rollback version %s; automatic deploys resume after a manual deploy (action=deploy)", st.BaselineVersion)
+	if holds(st.BaselineKind) {
+		d.Reason = fmt.Sprintf("held at %s version %s; automatic deploys resume after a manual deploy (action=deploy)", st.BaselineKind, st.BaselineVersion)
 		return d, nil
 	}
 	if len(candidates) == 0 && hold != "" {
@@ -430,7 +462,7 @@ func automatic(in Input, unit config.Unit, api API, repo gitx.Repo, ci *ciCache,
 	return d, nil
 }
 
-func dispatch(in Input, unit config.Unit, api API, ci *ciCache, candidates []string, head string) (Decision, error) {
+func dispatch(in Input, unit config.Unit, api API, repo gitx.Repo, ci *ciCache, candidates []string, head string) (Decision, error) {
 	d := Decision{Unit: unit.ID, Action: ActionSkip, Reason: "not selected"}
 	if in.Unit != unit.ID {
 		return d, nil
@@ -438,6 +470,39 @@ func dispatch(in Input, unit config.Unit, api API, ci *ciCache, candidates []str
 	switch in.Action {
 	case ActionDoctor:
 		d.Action, d.SHA, d.Reason = ActionDoctor, head, "connectivity check requested"
+		return d, nil
+	case ActionRedeploy, ActionRebuild:
+		refuse := func(why string) (Decision, error) {
+			d.Reason = in.Action + " refused: " + why
+			d.Attention = unit.ID + ": " + d.Reason
+			return d, nil
+		}
+		if !gitx.ValidSHA(in.Version) {
+			return refuse("version must be a full 40-character commit SHA")
+		}
+		onBranch := false
+		if repo.HasCommit(in.Version) {
+			var err error
+			if onBranch, err = repo.IsAncestor(in.Version, head); err != nil {
+				return d, err
+			}
+		}
+		if !onBranch {
+			return refuse(short(in.Version) + " is not on " + in.Config.Branch)
+		}
+		v, detail, err := ci.verdict(in.Version, unit)
+		if err != nil {
+			return d, err
+		}
+		if v != CISuccess {
+			return refuse("required CI for " + short(in.Version) + " is " + v + " (" + detail + ")")
+		}
+		st, err := ReadState(api, unit)
+		if err != nil {
+			return d, err
+		}
+		d.Action, d.SHA, d.Version, d.Baseline = in.Action, in.Version, in.Version, st.Baseline
+		d.Reason = "manual " + in.Action + " of " + short(in.Version)
 		return d, nil
 	case ActionRollback:
 		if !ValidVersion(in.Version) {

@@ -1,6 +1,7 @@
 package selection
 
 import (
+	"cmp"
 	"errors"
 	"strings"
 	"testing"
@@ -56,6 +57,8 @@ type world struct {
 	repo *fakeRepo
 	gh   *fakeGitHub
 	api  GuardAPI
+	// runID is the simulated GITHUB_RUN_ID; "1" when unset.
+	runID string
 }
 
 func newWorld(t *testing.T, cfg *config.Config) *world {
@@ -107,7 +110,8 @@ func (w *world) run(event, trigger string, outcomes map[string]string, dispatch 
 			continue
 		}
 		unit, _ := w.cfg.Unit(id)
-		g, err := Guard(w.api, w.cfg, unit, d, "1", "https://example.test/run/1")
+		d.Repo = testRepo
+		g, err := Guard(w.api, w.cfg, unit, d, cmp.Or(w.runID, "1"), "https://example.test/run/1")
 		if errors.Is(err, ErrPreviousAutomaticFailure) {
 			failed[id] = true // a nonzero guard exit fails the job and blocks dependants
 			d.Action, d.Reason = ActionSkip, g.Reason

@@ -373,6 +373,32 @@ func SupportsRollbackCheckVersion(version string) bool {
 	return major > 1 || (major == 1 && (minor > 2 || (minor == 2 && patch >= 3)))
 }
 
+// recoveryPseudoSince is the commit time (UTC, yyyymmddhhmmss) of the first commit with the
+// redeploy and rebuild actions. Same rule as failureExcerptPseudoSince.
+const recoveryPseudoSince = "20261222030000"
+
+// SupportsRecoveryVersion gates the redeploy and rebuild actions (added after v1.2.3). A
+// workflow pinned to an older tool does not offer them and keeps its previous steps.
+func SupportsRecoveryVersion(version string) bool {
+	if sourceSHAPattern.MatchString(version) {
+		return true
+	}
+	if m := pseudoVersionTime.FindStringSubmatch(version); m != nil {
+		return m[1] >= recoveryPseudoSince
+	}
+	parts := strings.Split(strings.TrimPrefix(version, "v"), ".")
+	if len(parts) != 3 || strings.Contains(version, "-") {
+		return false
+	}
+	major, e1 := strconv.Atoi(parts[0])
+	minor, e2 := strconv.Atoi(parts[1])
+	patch, e3 := strconv.Atoi(parts[2])
+	if e1 != nil || e2 != nil || e3 != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && (minor > 2 || (minor == 2 && patch >= 4)))
+}
+
 // SupportsFailureReport reports whether the pinned Upstate CLI has `upstate hook failed`
 // (Upstate CLI 0.2.53).
 func (u *Upstate) SupportsFailureReport() bool {

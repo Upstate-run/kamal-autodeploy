@@ -174,7 +174,7 @@ func (c *Client) RunsForSHA(sha string) ([]WorkflowRun, error) {
 type DeploymentPayload struct {
 	AutomaticHead string `json:"automatic_head,omitempty"`
 	Unit          string `json:"unit"`
-	Kind          string `json:"kind"` // deploy | rollback
+	Kind          string `json:"kind"` // deploy | rollback | redeploy | rebuild
 	Version       string `json:"version,omitempty"`
 	RunID         string `json:"run_id,omitempty"`
 }
