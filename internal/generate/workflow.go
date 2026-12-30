@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -107,6 +108,33 @@ func Classify(existing, generated []byte) string {
 		return HandEdited
 	}
 	return Outdated
+}
+
+// shellNames are the shell variables and temporary directory names of the steps that
+// capture and finalize Kamal's output.
+type shellNames struct {
+	dir, start, status, poll string // the Kamal step
+	finalDir, finalPrefix    string // the finalize step
+	tempPrefix, missingInput string
+}
+
+var plainNames = shellNames{
+	dir:          "autodeploy_dir",
+	start:        "autodeploy_start",
+	status:       "autodeploy_status",
+	poll:         "autodeploy_i",
+	finalDir:     "autodeploy_dir",
+	finalPrefix:  "autodeploy_prefix",
+	tempPrefix:   "kamal-autodeploy-",
+	missingInput: "/nonexistent-autodeploy-dir",
+}
+
+// namesFor returns the names the workflow pinned to this tool version uses.
+func namesFor(toolVersion string) shellNames {
+	if config.SupportsPlainNamesVersion(toolVersion) {
+		return plainNames
+	}
+	return namesBeforeV125
 }
 
 type writer struct {
@@ -650,19 +678,22 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 		fmt.Sprintf(`  deploy) %s deploy%s --version="$DEPLOY_SHA" ;;`, execution, args),
 	}
 	if config.SupportsRecoveryVersion(c.ToolVersion) {
-		caseLines = append(caseLines, recoveryCases(execution, args)...)
+		caseLines = append(caseLines, recoveryCases(execution, args, config.SupportsImageReportVersion(c.ToolVersion))...)
 	}
 	caseLines = append(caseLines,
 		`  rollback)`,
 		`    [[ "$ROLLBACK_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "::error::invalid rollback version"; exit 1; }`,
 	)
+	if config.SupportsImageReportVersion(c.ToolVersion) {
+		caseLines = append(caseLines, rollbackImageCheck(execution, args)...)
+	}
 	caseLines = append(caseLines, rollback...)
 	caseLines = append(caseLines,
 		`  *) echo "::error::unknown action $ACTION"; exit 1 ;;`,
 		`esac`,
 	)
 	if config.SupportsFailureExcerptVersion(c.ToolVersion) {
-		for _, line := range CaptureScript(u.ID, caseLines) {
+		for _, line := range CaptureScript(namesFor(c.ToolVersion), u.ID, caseLines) {
 			w.l(10, "%s", line)
 		}
 	} else {
@@ -684,6 +715,10 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	}
 	if c.Upstate != nil && config.SupportsFailureExcerptVersion(c.ToolVersion) && config.SupportsFailureReportVersion(c.ToolVersion) && c.Upstate.SupportsFailureExcerpt() && c.Upstate.SupportsFailureReport() {
 		renderFailureReport(w, u)
+	}
+
+	if config.SupportsImageReportVersion(c.ToolVersion) {
+		renderImageReport(w)
 	}
 
 	w.l(6, "- name: Record the outcome on the GitHub Deployment")
@@ -722,9 +757,9 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 // rollback needs. The image name comes from `config`, Kamal's own resolution of the config
 // file, destination and ERB; that output is only read, never printed. `registry login
 // --skip-remote` logs the runner in without connecting to a host or running hooks.
-func recoveryCases(execution, args string) []string {
+func recoveryCases(execution, args string, report bool) []string {
 	const unchanged = `No host was changed. Use action=rebuild to build this commit, or fix the cause and redeploy again. Automatic deploys of this unit stay stopped until a manual deploy succeeds."; exit 1; }`
-	return []string{
+	lines := []string{
 		`  redeploy)`,
 		fmt.Sprintf(`    redeploy_image="$(%s config%s --version="$DEPLOY_SHA" 2>/dev/null | sed -n 's/^:absolute_image: //p')" || redeploy_image=""`, execution, args),
 		`    redeploy_image_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]*$'`,
@@ -738,6 +773,55 @@ func recoveryCases(execution, args string) []string {
 		`      exit "$redeploy_status"`,
 		`    } ;;`,
 		fmt.Sprintf(`  rebuild) %s deploy%s --version="$DEPLOY_SHA" ;;`, execution, args),
+	}
+	if !report {
+		return lines
+	}
+	// The last value written wins, so every early exit above the check reports unconfirmed.
+	out := []string{lines[0], `    echo "image=unconfirmed" >> "$GITHUB_OUTPUT" || true`}
+	for _, line := range lines[1:] {
+		out = append(out, line)
+		if strings.Contains(line, "imagetools inspect") {
+			out = append(out,
+				`    echo "image=found" >> "$GITHUB_OUTPUT" || true`,
+				`    echo "::notice::The registry has the image for $DEPLOY_SHA (checked $(date -u +%Y-%m-%dT%H:%M:%SZ))."`,
+			)
+		}
+	}
+	return out
+}
+
+// rollbackImageCheck asks the registry for the image of the version being rolled back to and
+// says what it found before Kamal runs. It never stops or fails the rollback: Kamal starts the
+// containers already on the hosts, which need no registry. Each call is bounded so a registry
+// that does not answer cannot hold up an urgent rollback for long.
+func rollbackImageCheck(execution, args string) []string {
+	return []string{
+		fmt.Sprintf(`    rollback_image="$(timeout -k 2 18 %s config%s --version="$ROLLBACK_VERSION" 2>/dev/null </dev/null | sed -n 's/^:absolute_image: //p')" || rollback_image=""`, execution, args),
+		`    rollback_image_pattern='^[A-Za-z0-9][A-Za-z0-9._:/-]*$'`,
+		`    image=unconfirmed`,
+		`    if [[ "$rollback_image" =~ $rollback_image_pattern && "$rollback_image" == *":$ROLLBACK_VERSION" && "$rollback_image" != localhost[:/]* ]] &&`,
+		fmt.Sprintf(`      timeout -k 2 18 %s registry login --skip-remote%s </dev/null &&`, execution, args),
+		`      timeout -k 2 18 docker buildx imagetools inspect "$rollback_image" > /dev/null; then image=found; fi`,
+		`    echo "image=$image" >> "$GITHUB_OUTPUT" || true`,
+		`    if [ "$image" = found ]; then`,
+		`      echo "::notice::The registry has the image for $ROLLBACK_VERSION (checked $(date -u +%Y-%m-%dT%H:%M:%SZ))."`,
+		`    else`,
+		`      echo "::warning::Could not confirm that the registry has the image for $ROLLBACK_VERSION. The rollback continues with the containers kept on your servers."`,
+		`    fi`,
+	}
+}
+
+// renderImageReport turns the check's answer into step names. Upstate reads step names and
+// conclusions from the run's jobs, so it needs no registry access and no extra permission.
+func renderImageReport(w *writer) {
+	for _, step := range []struct{ name, value, text string }{
+		{"Registry has the image", "found", "The registry answered for this version's image during this run."},
+		{"Registry image not confirmed", "unconfirmed", "This run could not confirm that the registry has this version's image."},
+	} {
+		w.l(6, "- name: %s", step.name)
+		w.l(8, "if: ${{ always() && steps.kamal.outputs.image == '%s' }}", step.value)
+		w.l(8, "run: echo %s", shellQuote(step.text))
 	}
 }
 
@@ -881,15 +965,15 @@ const captureMaxBytes = 2097152
 // The step waits (bounded to 30 seconds, by marker files rather than `wait`, which older bash
 // cannot do for process substitutions) for both capture processes, so the job log is complete. If
 // mktemp is unavailable Kamal simply runs uncaptured.
-func CaptureScript(unit string, invocation []string) []string {
+func CaptureScript(names shellNames, unit string, invocation []string) []string {
 	lines := []string{
-		`kad_dir=""`,
-		fmt.Sprintf(`kad_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kad-%s.XXXXXX" 2>/dev/null)" || kad_dir=""`, unit),
-		`if [ -n "$kad_dir" ]; then`,
-		`  echo "capture_dir=$kad_dir" >> "$GITHUB_OUTPUT" || true`,
-		fmt.Sprintf(`  exec 8> >({ kamal-autodeploy capture-tail --max-bytes %d "$kad_dir/stdout.log" || true; cat; : > "$kad_dir/stdout.done"; })`, captureMaxBytes),
-		fmt.Sprintf(`  exec 9> >({ kamal-autodeploy capture-tail --max-bytes %d "$kad_dir/stderr.log" >&2 || true; cat >&2; : > "$kad_dir/stderr.done"; } 8>&-)`, captureMaxBytes),
-		`  kad_start=$SECONDS`,
+		`{dir}=""`,
+		fmt.Sprintf(`{dir}="$(mktemp -d "${RUNNER_TEMP:-/tmp}/{temp}%s.XXXXXX" 2>/dev/null)" || {dir}=""`, unit),
+		`if [ -n "${dir}" ]; then`,
+		`  echo "capture_dir=${dir}" >> "$GITHUB_OUTPUT" || true`,
+		fmt.Sprintf(`  exec 8> >({ kamal-autodeploy capture-tail --max-bytes %d "${dir}/stdout.log" || true; cat; : > "${dir}/stdout.done"; })`, captureMaxBytes),
+		fmt.Sprintf(`  exec 9> >({ kamal-autodeploy capture-tail --max-bytes %d "${dir}/stderr.log" >&2 || true; cat >&2; : > "${dir}/stderr.done"; } 8>&-)`, captureMaxBytes),
+		`  {start}=$SECONDS`,
 		`  set +e`,
 		`  (`,
 		`    set -euo pipefail`,
@@ -899,14 +983,14 @@ func CaptureScript(unit string, invocation []string) []string {
 	}
 	lines = append(lines,
 		`  ) >&8 2>&9 8>&- 9>&-`,
-		`  kad_status=$?`,
+		`  {status}=$?`,
 		`  set -e`,
-		`  echo "duration_seconds=$((SECONDS - kad_start))" >> "$GITHUB_OUTPUT" || true`,
+		`  echo "duration_seconds=$((SECONDS - {start}))" >> "$GITHUB_OUTPUT" || true`,
 		`  exec 8>&- 9>&-`,
 		`  # Each capture process drops a marker when it has passed on its last byte; wait for both,`,
 		`  # for at most 30 seconds (a process Kamal left running can hold a stream open).`,
-		`  for kad_i in $(seq 1 300); do`,
-		`    if [ -e "$kad_dir/stdout.done" ] && [ -e "$kad_dir/stderr.done" ]; then break; fi`,
+		`  for {poll} in $(seq 1 300); do`,
+		`    if [ -e "${dir}/stdout.done" ] && [ -e "${dir}/stderr.done" ]; then break; fi`,
 		`    sleep 0.1`,
 		`  done`,
 		`else`,
@@ -919,12 +1003,19 @@ func CaptureScript(unit string, invocation []string) []string {
 	}
 	lines = append(lines,
 		`  )`,
-		`  kad_status=$?`,
+		`  {status}=$?`,
 		`  set -e`,
 		`fi`,
-		`echo "exit_code=$kad_status" >> "$GITHUB_OUTPUT" || true`,
-		`exit "$kad_status"`,
+		`echo "exit_code=${status}" >> "$GITHUB_OUTPUT" || true`,
+		`exit "${status}"`,
 	)
+	r := strings.NewReplacer("{dir}", names.dir, "{start}", names.start, "{status}", names.status,
+		"{poll}", names.poll, "{temp}", names.tempPrefix)
+	for i := range lines {
+		if !strings.HasPrefix(lines[i], "    ") || !slices.Contains(invocation, lines[i][4:]) {
+			lines[i] = r.Replace(lines[i])
+		}
+	}
 	return lines
 }
 
@@ -989,14 +1080,16 @@ func renderFinalizeOutput(w *writer, c *config.Config, u config.Unit, kamalRuns 
 	// The capture directory is a step output, which later code in the Kamal step could in
 	// principle overwrite. Only the exact directory this unit's own mktemp pattern could have
 	// produced (an existing, non-symlink directory owned by this user) is read or removed.
-	w.l(10, `kad_d="${KAMAL_AUTODEPLOY_CAPTURE_DIR:-}"`)
-	w.l(10, `kad_p="${RUNNER_TEMP:-/tmp}/kad-"%s"."`, shellQuote(u.ID))
-	w.l(10, `case "$kad_d" in`)
-	w.l(10, `  "$kad_p"*) case "${kad_d#"$kad_p"}" in ''|*[!A-Za-z0-9]*) kad_d="" ;; esac ;;`)
-	w.l(10, `  *) kad_d="" ;;`)
+	n := namesFor(c.ToolVersion)
+	d, p := n.finalDir, n.finalPrefix
+	w.l(10, `%s="${KAMAL_AUTODEPLOY_CAPTURE_DIR:-}"`, d)
+	w.l(10, `%s="${RUNNER_TEMP:-/tmp}/%s"%s"."`, p, n.tempPrefix, shellQuote(u.ID))
+	w.l(10, `case "$%s" in`, d)
+	w.l(10, `  "$%s"*) case "${%s#"$%s"}" in ''|*[!A-Za-z0-9]*) %s="" ;; esac ;;`, p, d, p, d)
+	w.l(10, `  *) %s="" ;;`, d)
 	w.l(10, `esac`)
-	w.l(10, `if [ -n "$kad_d" ] && { [ ! -d "$kad_d" ] || [ -L "$kad_d" ] || [ ! -O "$kad_d" ]; }; then kad_d=""; fi`)
-	w.l(10, `KAMAL_AUTODEPLOY_CAPTURE_DIR="$kad_d"`)
+	w.l(10, `if [ -n "$%s" ] && { [ ! -d "$%s" ] || [ -L "$%s" ] || [ ! -O "$%s" ]; }; then %s=""; fi`, d, d, d, d, d)
+	w.l(10, `KAMAL_AUTODEPLOY_CAPTURE_DIR="$%s"`, d)
 	// Log files are passed only when capture produced a directory; otherwise the summary says
 	// so and the excerpt is links and metadata only.
 	w.l(10, `logs=(); no_excerpt=""`)
@@ -1022,7 +1115,7 @@ func renderFinalizeOutput(w *writer, c *config.Config, u config.Unit, kamalRuns 
 		w.l(10, `  "$KAMAL_AUTODEPLOY_UPSTATE_CLI" hook excerpt $flag --operation "$%s" --unit %s --attempt "$KAMAL_AUTODEPLOY_RUN_ATTEMPT" --exit-code "${KAMAL_AUTODEPLOY_EXIT_CODE:--1}" "${logs[@]}" $step_flag --run-url "$run_url" --run-id "$KAMAL_AUTODEPLOY_RUN_ID" --workflow "$KAMAL_AUTODEPLOY_WORKFLOW" --job "$KAMAL_AUTODEPLOY_JOB" || echo "::notice::Upstate failure excerpt skipped; the deployment and its receipt are unaffected."`, UpstateOperationEnv, shellQuote(u.ID))
 		w.l(10, `fi`)
 	}
-	w.l(10, `rm -rf -- "${KAMAL_AUTODEPLOY_CAPTURE_DIR:-/nonexistent-kad-dir}"`)
+	w.l(10, `rm -rf -- "${KAMAL_AUTODEPLOY_CAPTURE_DIR:-%s}"`, n.missingInput)
 	w.l(10, "exit 0")
 }
 

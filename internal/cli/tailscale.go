@@ -40,7 +40,7 @@ func tailscaleKeyCommand(e *Env, args []string) error {
 	if !filepath.IsAbs(base) || strings.ContainsAny(base, "\r\n") {
 		return errors.New("invalid runner temporary directory")
 	}
-	dir, err := os.MkdirTemp(base, "kad-tailscale-")
+	dir, err := os.MkdirTemp(base, "kamal-autodeploy-tailscale-")
 	if err != nil {
 		return errors.New("cannot create Tailscale key directory")
 	}

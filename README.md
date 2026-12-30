@@ -31,7 +31,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 ## Install
 
 ```sh
-go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.4
+go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.5
 ```
 
 Published releases also provide macOS/Linux binary archives and `checksums.txt`; use those when Go is not installed locally and verify the archive checksum before use. Go installs use the module proxy and checksum database. The generated workflow pins the reviewed tool version. See [the release configuration](.goreleaser.yaml).
@@ -148,11 +148,11 @@ locally with the same behavior:
 kamal-autodeploy preview --base BASE_COMMIT_SHA --head PR_HEAD_SHA
 ```
 
-After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.4` and
+After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.5` and
 review the generated workflow to add Kamal output capture, a failure job
 summary and failed-step reporting. For Upstate receipts with configuration
 snapshots, optional failure excerpts and failed-step reports, add
-`--upstate-cli 0.2.53` or pin a newer Upstate CLI release.
+`--upstate-cli 0.2.93` or pin a newer Upstate CLI release.
 
 ## Configuration
 
@@ -194,6 +194,7 @@ With the Upstate CLI, `upstate deploy <unit>` and `upstate rollback <unit> <vers
 
 - **Deploy now** deploys the newest commit on main with passing required CI, even without changes.
 - **Rollback** runs `<command> rollback <version>` from main's config. Afterwards the unit is **held**: automatic deploys skip it (they would redeploy the code you rolled back) until a manual deploy.
+- **Image check** (tool v1.2.5 or newer): before a rollback, the run asks your registry for that version's image and says what it found. It never stops the rollback, which uses the containers on your servers.
 - **A failed rollback** leaves the running version unknown: automatic deploys stop for that unit until a manual deploy succeeds, and runs fail with an attention message until you deploy or a rollback succeeds. A rollback to a version that has no container on an app host also counts as failed (tool v1.2.3 or newer).
 - Deploys run outside this workflow (from a laptop) are not seen; the baseline stays the last deploy this workflow recorded, and the next automatic deploy may replace what you deployed by hand.
 
@@ -206,7 +207,7 @@ gh workflow run kamal-autodeploy.yml -f action=redeploy -f unit=rails -f version
 gh workflow run kamal-autodeploy.yml -f action=rebuild -f unit=rails -f version=<full commit sha>
 ```
 
-`redeploy` runs `<command> deploy --skip-push --version=<sha>`. Kamal pulls that tag from your registry onto every app host and deploys it, and nothing is built. Before that, the job logs the runner in to the registry and checks that the tag exists. If the tag is missing, or the registry cannot be asked from the runner, the run fails without changing a host. Kamal removes a host's copy of the image before it pulls, so if a pull fails on a host after this check, a rollback to that version may no longer work there. `rebuild` builds the commit and deploys it as `--version=<sha>`. The new image replaces any image already tagged with that SHA, and it may differ from the one you ran before if your build is not fully pinned.
+`redeploy` runs `<command> deploy --skip-push --version=<sha>`. Kamal pulls that tag from your registry onto every app host and deploys it, and nothing is built. Before that, the job logs the runner in to the registry and checks that the tag exists. If the tag is missing, or the registry cannot be asked from the runner, the run fails without changing a host. Kamal removes a host's copy of the image before it pulls, so if a pull fails on a host after this check, a rollback to that version may no longer work there. With tool v1.2.5 or newer the run also says whether it found the image. `rebuild` builds the commit and deploys it as `--version=<sha>`. The new image replaces any image already tagged with that SHA, and it may differ from the one you ran before if your build is not fully pinned.
 
 Both need a full 40-character SHA of a commit on main whose required CI workflows passed. The deploy job checks this again just before Kamal, and refuses a re-run of either action: dispatch it again. GitHub eventually deletes old workflow runs, and a commit whose runs are gone is refused. Kamal configuration, hooks, wrapper and `Gemfile.lock` come from that commit. The unit definition and the workflow come from main.
 
@@ -241,7 +242,7 @@ In CI, a git-ignored secrets file (`.kamal/secrets.rails`) is written with `NAME
 If the project is connected to Upstate (committed `.upstate/*.json` and managed Kamal hooks), CI deploys can produce full Upstate receipts:
 
 ```sh
-kamal-autodeploy init --upstate-cli 0.2.74   # pins the upstate CLI version + SHA-256 from Upstate-run/cli-releases
+kamal-autodeploy init --upstate-cli 0.2.93   # pins the upstate CLI version + SHA-256 from Upstate-run/cli-releases
 kamal-autodeploy provision                   # offers to store the environment's hook token (interactive yes only)
 ```
 

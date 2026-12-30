@@ -95,6 +95,11 @@ cannot pull; either can leave that host without the image.
 `--skip-push` is the only thing that keeps a redeploy from building, so a wrapper must pass
 its arguments through to Kamal.
 
+A rollback asks the registry the same question and reports the answer without acting on it,
+since Kamal starts containers already on the hosts. The calls are time-limited and their
+failure never fails the step. Each run that asked has a step named `Registry has the image` or
+`Registry image not confirmed`, which carries no version, image name or credential.
+
 Either action leaves the unit held, and a later manual deploy releases it. The serialized
 guard also refuses a deploy job that was selected before the hold, and any re-run of a
 deploy job while the unit is held (after a rollback too). Dispatch `action=deploy` to deploy

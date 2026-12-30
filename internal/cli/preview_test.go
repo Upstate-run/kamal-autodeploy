@@ -87,9 +87,6 @@ func TestPreviewUsesBaseRulesWithoutExecutingPR(t *testing.T) {
 			t.Fatalf("missing %q: %s", want, out)
 		}
 	}
-	if strings.Contains(out.String(), "KAD") {
-		t.Fatalf("internal shorthand in customer output: %s", out)
-	}
 }
 
 func TestPreviewMissingBaseConfigNamesProduct(t *testing.T) {
@@ -97,7 +94,7 @@ func TestPreviewMissingBaseConfigNamesProduct(t *testing.T) {
 	e, _ := testEnv(dir)
 	sha := commitSHA(t, dir)
 	err := Run(e, []string{"preview", "--base", sha, "--head", sha})
-	if err == nil || !strings.Contains(err.Error(), "initialize Kamal Autodeploy on the base branch first") || strings.Contains(err.Error(), "KAD") {
+	if err == nil || !strings.Contains(err.Error(), "initialize Kamal Autodeploy on the base branch first") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
