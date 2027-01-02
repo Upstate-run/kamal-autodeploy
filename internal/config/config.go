@@ -442,6 +442,32 @@ func SupportsImageReportVersion(version string) bool {
 	return SupportsPlainNamesVersion(version)
 }
 
+// outsideGemsPseudoSince is the commit time (UTC, yyyymmddhhmmss) of the first commit whose
+// workflows move the installed gems out of the checkout. Same rule as failureExcerptPseudoSince.
+const outsideGemsPseudoSince = "20270101000000"
+
+// SupportsOutsideGemsVersion gates that step (added after v1.2.5). A workflow pinned to an
+// older tool keeps its previous steps.
+func SupportsOutsideGemsVersion(version string) bool {
+	if sourceSHAPattern.MatchString(version) {
+		return true
+	}
+	if m := pseudoVersionTime.FindStringSubmatch(version); m != nil {
+		return m[1] >= outsideGemsPseudoSince
+	}
+	parts := strings.Split(strings.TrimPrefix(version, "v"), ".")
+	if len(parts) != 3 || strings.Contains(version, "-") {
+		return false
+	}
+	major, e1 := strconv.Atoi(parts[0])
+	minor, e2 := strconv.Atoi(parts[1])
+	patch, e3 := strconv.Atoi(parts[2])
+	if e1 != nil || e2 != nil || e3 != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && (minor > 2 || (minor == 2 && patch >= 6)))
+}
+
 // SupportsFailureReport reports whether the pinned Upstate CLI has `upstate hook failed`
 // (Upstate CLI 0.2.53).
 func (u *Upstate) SupportsFailureReport() bool {

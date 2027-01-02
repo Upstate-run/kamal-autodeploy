@@ -31,7 +31,7 @@ Works with [Upstate](https://upstate.cloud) for verified deploy receipts if you 
 ## Install
 
 ```sh
-go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.5
+go install github.com/Upstate-run/kamal-autodeploy/cmd/kamal-autodeploy@v1.2.6
 ```
 
 Published releases also provide macOS/Linux binary archives and `checksums.txt`; use those when Go is not installed locally and verify the archive checksum before use. Go installs use the module proxy and checksum database. The generated workflow pins the reviewed tool version. See [the release configuration](.goreleaser.yaml).
@@ -148,7 +148,7 @@ locally with the same behavior:
 kamal-autodeploy preview --base BASE_COMMIT_SHA --head PR_HEAD_SHA
 ```
 
-After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.5` and
+After upgrading Kamal Autodeploy, run `kamal-autodeploy init --tool-version v1.2.6` and
 review the generated workflow to add Kamal output capture, a failure job
 summary and failed-step reporting. For Upstate receipts with configuration
 snapshots, optional failure excerpts and failed-step reports, add
@@ -324,7 +324,7 @@ Before the first production run:
 - Authorize the generated CI public key for the configured SSH user on every target, separately from verifying server host fingerprints. Require remote doctor to pass once the workflow is on the default branch.
 - Review the **committed** `.upstate/*.json` mapping when enabling receipts. Its environment ID and origin must match the configured hook environment and origin. A correct local mapping that was not committed cannot configure a fresh runner; hook credentials deliberately refuse mismatched environments.
 - Review both `.kamal/secrets` and `.kamal/secrets-common` for laptop-only credential commands. A fresh runner cannot use credentials stored only in the developer's local Upstate machine store. Remove obsolete observer lookups only after confirming they are no longer needed by the app's deployment topology.
-- Preserve a supported Kamal local registry/remote builder setup rather than switching registries solely for CI. Exclude runner dependency caches such as `vendor/bundle/` from the Docker context when applicable.
+- Preserve a supported Kamal local registry/remote builder setup rather than switching registries solely for CI. With a local build context (`builder.context: .`), workflows using tool v1.2.6 or newer keep the runner's installed gems out of it; with an older `tool_version` or Bundler plugins, add `/vendor/bundle` to `.dockerignore`.
 - After the first green deployment, verify an Upstate receipt for that exact deployed version and timestamp. An older verified receipt is not evidence for the new deployment. A successful Kamal job alone does not establish hook delivery, notification delivery, or independent production verification. If hooks fail open, investigate their reporting status separately.
 
 ### Private SSH over Tailscale

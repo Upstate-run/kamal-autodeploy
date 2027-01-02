@@ -489,6 +489,9 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 	w.l(8, "with:")
 	if u.Kamal == config.KamalBundler {
 		w.l(10, "bundler-cache: true")
+		if config.SupportsOutsideGemsVersion(c.ToolVersion) {
+			renderMoveGems(w, kamalRuns)
+		}
 	} else {
 		w.l(10, "ruby-version: %s", quote(GemRubyVersion))
 		w.l(6, "- name: Install kamal %s", u.KamalVersion)
@@ -746,6 +749,35 @@ func renderUnit(w *writer, c *config.Config, u config.Unit) {
 		w.l(10, "rm -f %s", shellQuote(u.SecretsFile))
 	}
 	w.l(0, "")
+}
+
+// renderMoveGems takes the gems setup-ruby installed out of the checkout, so a local build
+// context (`builder.context: .`) does not copy them into the image. setup-ruby always
+// installs into vendor/bundle through Bundler's local config, which BUNDLE_PATH cannot
+// override, and it has already restored and saved its cache by the time this step runs.
+//
+// The config naming the new folder must leave the checkout too: in an image it would take
+// Bundler to a folder that only the runner has. BUNDLE_APP_CONFIG points later steps and
+// Kamal hooks at it, and the checkout gets its committed .bundle back. A repository that
+// tracks files in vendor/bundle, or uses Bundler plugins (indexed by their path under
+// .bundle), has links in .bundle or runs Bundler 1 keeps everything in place.
+func renderMoveGems(w *writer, kamalRuns string) {
+	w.l(6, "- name: Keep the installed gems out of the build context")
+	w.l(8, "if: ${{ %s }}", kamalRuns)
+	w.l(8, "run: |")
+	w.l(10, "set -euo pipefail")
+	w.l(10, `if [ -d vendor/bundle ] && [ -z "$(git ls-files vendor/bundle)" ] && [ ! -d .bundle/plugin ] && [ -z "$(find .bundle -type l)" ] && ! bundle --version | grep -q ' 1\.'; then`)
+	for _, line := range []string{
+		`mv vendor/bundle "$RUNNER_TEMP/bundle"`,
+		`bundle config set --local path "$RUNNER_TEMP/bundle"`,
+		`cp -R .bundle "$RUNNER_TEMP/bundle-config"`,
+		`rm -rf .bundle`,
+		`if [ -n "$(git ls-files .bundle)" ]; then git checkout -q -- .bundle; fi`,
+		`echo "BUNDLE_APP_CONFIG=$RUNNER_TEMP/bundle-config" >> "$GITHUB_ENV"`,
+	} {
+		w.l(12, "%s", line)
+	}
+	w.l(10, "fi")
 }
 
 // recoveryCases are the redeploy and rebuild arms. A rebuild is the ordinary deploy command
